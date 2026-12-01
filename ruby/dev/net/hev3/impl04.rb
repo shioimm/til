@@ -879,10 +879,11 @@ class HTTPClient
 
     def group_addresses_by_family(addresses)
       addresses.each_with_object({}) { |address, h|
-        family = address.is_a?(Resolv::IPv4) ? Socket::AF_INET : Socket::AF_INET6
+        selection_address = desynthesize_with_nat64_prefix(address)
+        family = selection_address.is_a?(Resolv::IPv4) ? Socket::AF_INET : Socket::AF_INET6
 
         h[family] ||= {}
-        h[family][address.to_s] = address
+        h[family][address.to_s] = selection_address
       }
     end
 
