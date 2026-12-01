@@ -994,6 +994,25 @@ class HTTPClient
       NAT64_SYNTHESIS_EXCLUDED_IPV4_RANGES.any? { it.include?(ipv4_address) }
     end
 
+    def desynthesize_with_nat64_prefix(address)
+      return address unless @nat64_prefix
+
+      ipv6_address = IPAddr.new(address.to_s)
+      return address unless ipv6_address.ipv6?
+
+      prefix = IPAddr.new(@nat64_prefix)
+      prefix_len = prefix.prefix
+      return address unless prefix.ipv6? && [32, 40, 48, 56, 64, 96].include?(prefix_len)
+      return address unless prefix.include?(ipv6_address)
+
+      addr_int = AddrInt.new(ipv6_address.to_i)
+      return address unless addr_int.u_octet_zero?
+
+      # RFC 6052 Section 2.2: ignore suffix bits when extracting IPv4.
+      ipv4_address = IPAddr.new(addr_int.embedded_ipv4(prefix_len), Socket::AF_INET)
+      Resolv::IPv4.create(ipv4_address.to_s)
+    end
+
     def synthesize_with_nat64_prefix(addr)
       ipv4_int = IPAddr.new_ntoh(addr.address).to_i
       AddrInt.synthesize(ipv4_int, @nat64_prefix).to_ipaddr
