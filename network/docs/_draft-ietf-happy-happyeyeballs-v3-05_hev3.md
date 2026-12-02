@@ -855,7 +855,8 @@ example.com. 60 IN HTTPS 1 svc2.example.com. ( alpn="h2" ipv6hint=2001:db8::4 )
 - [ ] 接続確立後により優先する接続試行を継続させるかキャンセルするかを考える (6) [MAY]
 - [ ] セッション再開時にCADを使うようにできるか検討する (6) [SHOULD]
 - [ ] Connection Attempt Delay Multiplierを導入するかどうか (6) [MAY]
-- [ ] 接続試行ごとに鍵共有 (key share) を新しく生成し、再利用しない (6) [MUST NOT]
+- [x] 接続試行ごとに鍵共有 (key share) を新しく生成し、再利用しない (6) [MUST NOT]
+  - ruby-opensslではSSLSocketごとにSSL_newしているので大丈夫
 - [ ] 2つのパケットを同時に送らないよう、小さなジッタやペーシングを適用する? (6) [MAY]
 - [ ] 同じホストやサービスを対象とする並行するHappy Eyeballs手続きの間で、試行のペーシングを調整する? (6)
 - [ ] ECHを有効にできる構成になったらSVCB応答を待つ必要がある (6.3) [MUST]
