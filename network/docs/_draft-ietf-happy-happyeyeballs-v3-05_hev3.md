@@ -849,6 +849,7 @@ example.com. 60 IN HTTPS 1 svc2.example.com. ( alpn="h2" ipv6hint=2001:db8::4 )
   優先アドレスファミリとして扱う (4.2) [なし]
   - Rubyにデフォルトルートを取得するAPIがないため一旦実装を見送る
 - [ ] DNSのTTLを扱うかどうかを検討する (4.4)
+  - MAYなので今の時点では実装しない
 - [x] Preferred Address Family Countを導入するかどうか? (5) [MAY] -> しない
   - IPv6 / IPv4が両方揃っている場合、優先するアドレスファミリの接続試行を何回連続して行うかの数
   - 推奨値が1なので導入しない
