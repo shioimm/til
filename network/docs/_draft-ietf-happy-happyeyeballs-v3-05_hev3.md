@@ -910,6 +910,12 @@ example.com. 60 IN HTTPS 1 svc2.example.com. ( alpn="h2" ipv6hint=2001:db8::4 )
     IPv6アドレスの逆合成で得たIPv4アドレス、アプリケーションから渡されたIPv4リテラルアドレス
   - 宛先ごとのIPv4経路判定 `ip -4 route get #{IPv4アドレス}` みたいな
     - `UDPSocket#connect`で代替できる...?
+      - (Linux) UDPのconnect内で経路検索を実行し、その失敗を返す
+      - (macOS) 公開XNU実装では適切な経路・インターフェースを見つけられない場合にENETUNREACHを返す
+      - (Win) UDPのconnectとWSAENETUNREACHは定義されている / UDP connectで経路なしを検出できるかは不明
+      - UDPとTCPで経路が異なる可能性がある
+    - むしろTCPのノンブロッキングconnectで実際に接続させたほうがよい?
+      - ENETUNREACHでPREF64ありの場合アドレス合成して接続試行、PREF64なしの場合その経路は失敗扱い
 - [-] PvDについて (9) [MUST] -> 対応しない
   - ホストが複数のネットワークやインターフェースに同時接続した際、
     ネットワークごとの設定情報 (IPアドレス、DNS、プロキシなど) を混同せずに一貫して管理・分離するための仕組み
