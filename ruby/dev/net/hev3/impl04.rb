@@ -218,7 +218,9 @@ class HTTPClient
           raise result.error if result.unexpected_error?
 
           if result.type == NAT64_PREFIX_RESULT
-            resolve_hostname_with_nat64_prefix_asynchronously!(result.success? ? result.records.first : nil)
+            prefix = result.success? ? result.records.first : nil
+            resolve_hostname_with_nat64_prefix_asynchronously!(prefix) if prefix
+            @nat64_discovery.complete!(prefix)
           else
             @connection_planner.add(result)
             last_error = result.error unless result.success?
@@ -283,6 +285,8 @@ class HTTPClient
   private
 
   def resolve_nat64_prefix_asynchronously!
+    @nat64_discovery.start!
+
     # Keep the result notifier open even if all destination queries finish first.
     @network_query_result_channel.expect_result
 
@@ -298,8 +302,6 @@ class HTTPClient
   end
 
   def resolve_hostname_with_nat64_prefix_asynchronously!(prefix)
-    return unless prefix
-
     @connection_planner.nat64_prefix = prefix
 
     @nat64_a_query_hostnames.each do |hostname|
@@ -605,11 +607,29 @@ class HTTPClient
     def initialize(resolver:)
       @resolver = resolver
       @prefix = nil
+      @status = :not_started
+    end
+
+    def start!
+      @status = :pending
+    end
+
+    def pending?
+      @status == :pending
     end
 
     def discover!
       records = @resolver.getresources("ipv4only.arpa", AAAA_TYPE)
-      @prefix = extract_prefix!(records)
+      extract_prefix!(records)
+    end
+
+    def complete!(prefix)
+      @prefix = prefix
+      @status = :completed
+    end
+
+    def completed?
+      @status == :completed
     end
 
     private
