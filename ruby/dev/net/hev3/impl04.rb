@@ -80,44 +80,31 @@ class HTTPClient
         ctx, address, _hostname, port = @connection_planner.next_connection_target
         addrinfo = Addrinfo.tcp(address.to_s, port)
 
-        if !@use_ssl &&
-           !@connection_planner.connection_target_available? &&
-           @tcp_connecting_sockets.empty? &&
-           !@network_query_result_channel.pending?
-          begin
-            @tcp_connected_socket = addrinfo.connect
-            break
-          rescue SystemCallError => e
-            last_error = e
-            raise last_error
-          end
-        else
-          socket = Socket.new(addrinfo.afamily, Socket::SOCK_STREAM)
-          begin
-            socket.connect_nonblock(addrinfo)
-            if @use_ssl
-              if (error = nonblocking_connect_with_tls(socket, ctx))
-                last_error = error
-                next
-              end
-
-              break if @tls_connected_socket
-
-              @connection_attempt_delay_expires_at = now + CONNECTION_ATTEMPT_DELAY
-            else
-              @tcp_connected_socket = socket
-              break
+        socket = Socket.new(addrinfo.afamily, Socket::SOCK_STREAM)
+        begin
+          socket.connect_nonblock(addrinfo)
+          if @use_ssl
+            if (error = nonblocking_connect_with_tls(socket, ctx))
+              last_error = error
+              next
             end
-          rescue IO::WaitWritable
+
+            break if @tls_connected_socket
+
             @connection_attempt_delay_expires_at = now + CONNECTION_ATTEMPT_DELAY
-            @tcp_connecting_sockets[socket] = [ctx, addrinfo]
-          rescue SystemCallError => e
-            socket.close
-            last_error = e
-            # この時点で待機対象のIOがない場合無期限に待機する可能性があるため、
-            # 未試行の候補がある場合は待機せずに次のエンドポイントを試す
-            next if @connection_planner.connection_target_available?
+          else
+            @tcp_connected_socket = socket
+            break
           end
+        rescue IO::WaitWritable
+          @connection_attempt_delay_expires_at = now + CONNECTION_ATTEMPT_DELAY
+          @tcp_connecting_sockets[socket] = [ctx, addrinfo]
+        rescue SystemCallError => e
+          socket.close
+          last_error = e
+          # この時点で待機対象のIOがない場合無期限に待機する可能性があるため、
+          # 未試行の候補がある場合は待機せずに次のエンドポイントを試す
+          next if @connection_planner.connection_target_available?
         end
       end
 
