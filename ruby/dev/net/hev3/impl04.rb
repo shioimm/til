@@ -56,7 +56,7 @@ class HTTPClient
   def run
     now = current_clock_time
 
-    resolve_nat64_prefix_asynchronously! if address_synthesis_needed?
+    resolve_nat64_prefix_asynchronously! if ipv6_reachable?
 
     @connection_planner.query_record_types.each do |type|
       resolve_hostname_asynchronously!(type)
@@ -271,11 +271,7 @@ class HTTPClient
   end
 
   def resolve_hostname_asynchronously!(type, hostname = HOST)
-    if address_synthesis_needed?
-      if [AAAA_TYPE, A_TYPE].include?(type) && !@nat64_a_query_hostnames.include?(hostname)
-        @nat64_a_query_hostnames << hostname
-      end
-    end
+    @nat64_a_query_hostnames << hostname if defer_a_query?(type, hostname)
 
     @network_query_result_channel.expect_result
 
@@ -297,6 +293,12 @@ class HTTPClient
   end
 
   private
+
+  def defer_a_query?(type, hostname)
+    type == AAAA_TYPE &&
+      !@connection_planner.query_record_types.include?(A_TYPE) &&
+      !@nat64_a_query_hostnames.include?(hostname)
+  end
 
   def resolve_nat64_prefix_asynchronously!
     @nat64_discovery.start!
@@ -439,10 +441,6 @@ class HTTPClient
     else
       raise "no network connectivity"
     end
-  end
-
-  def address_synthesis_needed?
-    ipv6_reachable? && !ipv4_reachable?
   end
 
   def ipv4_reachable?
