@@ -80,44 +80,31 @@ class HTTPClient
         ctx, address, _hostname, port = @connection_planner.next_connection_target
         addrinfo = Addrinfo.tcp(address.to_s, port)
 
-        if !@use_ssl &&
-           !@connection_planner.connection_target_available? &&
-           @tcp_connecting_sockets.empty? &&
-           !@network_query_result_channel.pending?
-          begin
-            @tcp_connected_socket = addrinfo.connect
-            break
-          rescue SystemCallError => e
-            last_error = e
-            raise last_error
-          end
-        else
-          socket = Socket.new(addrinfo.afamily, Socket::SOCK_STREAM)
-          begin
-            socket.connect_nonblock(addrinfo)
-            if @use_ssl
-              if (error = nonblocking_connect_with_tls(socket, ctx))
-                last_error = error
-                next
-              end
-
-              break if @tls_connected_socket
-
-              @connection_attempt_delay_expires_at = now + CONNECTION_ATTEMPT_DELAY
-            else
-              @tcp_connected_socket = socket
-              break
+        socket = Socket.new(addrinfo.afamily, Socket::SOCK_STREAM)
+        begin
+          socket.connect_nonblock(addrinfo)
+          if @use_ssl
+            if (error = nonblocking_connect_with_tls(socket, ctx))
+              last_error = error
+              next
             end
-          rescue IO::WaitWritable
+
+            break if @tls_connected_socket
+
             @connection_attempt_delay_expires_at = now + CONNECTION_ATTEMPT_DELAY
-            @tcp_connecting_sockets[socket] = [ctx, addrinfo]
-          rescue SystemCallError => e
-            socket.close
-            last_error = e
-            # この時点で待機対象のIOがない場合無期限に待機する可能性があるため、
-            # 未試行の候補がある場合は待機せずに次のエンドポイントを試す
-            next if @connection_planner.connection_target_available?
+          else
+            @tcp_connected_socket = socket
+            break
           end
+        rescue IO::WaitWritable
+          @connection_attempt_delay_expires_at = now + CONNECTION_ATTEMPT_DELAY
+          @tcp_connecting_sockets[socket] = [ctx, addrinfo]
+        rescue SystemCallError => e
+          socket.close
+          last_error = e
+          # この時点で待機対象のIOがない場合無期限に待機する可能性があるため、
+          # 未試行の候補がある場合は待機せずに次のエンドポイントを試す
+          next if @connection_planner.connection_target_available?
         end
       end
 
@@ -231,7 +218,9 @@ class HTTPClient
           raise result.error if result.unexpected_error?
 
           if result.type == NAT64_PREFIX_RESULT
-            resolve_hostname_with_nat64_prefix_asynchronously!(result.success? ? result.records.first : nil)
+            prefix = result.success? ? result.records.first : nil
+            resolve_hostname_with_nat64_prefix_asynchronously!(prefix) if prefix
+            @nat64_discovery.complete!(prefix)
           else
             @connection_planner.add(result)
             last_error = result.error unless result.success?
@@ -296,6 +285,8 @@ class HTTPClient
   private
 
   def resolve_nat64_prefix_asynchronously!
+    @nat64_discovery.start!
+
     # Keep the result notifier open even if all destination queries finish first.
     @network_query_result_channel.expect_result
 
@@ -311,8 +302,6 @@ class HTTPClient
   end
 
   def resolve_hostname_with_nat64_prefix_asynchronously!(prefix)
-    return unless prefix
-
     @connection_planner.nat64_prefix = prefix
 
     @nat64_a_query_hostnames.each do |hostname|
@@ -618,11 +607,29 @@ class HTTPClient
     def initialize(resolver:)
       @resolver = resolver
       @prefix = nil
+      @status = :not_started
+    end
+
+    def start!
+      @status = :pending
+    end
+
+    def pending?
+      @status == :pending
     end
 
     def discover!
       records = @resolver.getresources("ipv4only.arpa", AAAA_TYPE)
-      @prefix = extract_prefix!(records)
+      extract_prefix!(records)
+    end
+
+    def complete!(prefix)
+      @prefix = prefix
+      @status = :completed
+    end
+
+    def completed?
+      @status == :completed
     end
 
     private
