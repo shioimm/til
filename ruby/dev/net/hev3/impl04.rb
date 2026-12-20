@@ -44,8 +44,6 @@ class HTTPClient
     @network_query_result_channel = NetworkQueryResultChannel.new
     @network_query_threads = []
 
-    @nat64_a_query_hostnames = []
-
     @connection_planner = ConnectionPlanner.new(record_types, self, origin_port: @port)
 
     @tcp_connecting_sockets = {}  # TCPSocket => [SSLContext, Addrinfo]
@@ -233,7 +231,7 @@ class HTTPClient
             prefix = result.success? ? result.records.first : nil
 
             if prefix
-              resolve_hostname_with_nat64_prefix_asynchronously!(prefix)
+              @connection_planner.apply_nat64_prefix!(prefix)
             else
               @connection_planner.discard_nat64_retries
             end
@@ -275,8 +273,6 @@ class HTTPClient
   end
 
   def resolve_hostname_asynchronously!(type, hostname = HOST)
-    @nat64_a_query_hostnames << hostname if defer_a_query?(type, hostname)
-
     query_asynchronously!(type, hostname) do
       if hostname == HOST && [AAAA_TYPE, A_TYPE].include?(type)
         initial_getresources(type) # => HTTPClient#initial_getresources
@@ -287,12 +283,6 @@ class HTTPClient
   end
 
   private
-
-  def defer_a_query?(type, hostname)
-    type == AAAA_TYPE &&
-      !@connection_planner.query_record_types.include?(A_TYPE) &&
-      !@nat64_a_query_hostnames.include?(hostname)
-  end
 
   def resolve_nat64_prefix_asynchronously!
     @nat64_discovery.start!
@@ -314,14 +304,6 @@ class HTTPClient
 
     Thread.pass
     @network_query_threads.push(thread)
-  end
-
-  def resolve_hostname_with_nat64_prefix_asynchronously!(prefix)
-    @connection_planner.nat64_prefix = prefix
-
-    @nat64_a_query_hostnames.each do |hostname|
-      resolve_hostname_asynchronously!(A_TYPE, hostname)
-    end
   end
 
   def request(socket)
@@ -794,7 +776,7 @@ class HTTPClient
         @selected_endpoints.include?(address)
       end
 
-      def apply_nat64_prefix!(prefix)
+      def update_addresses_for_nat64!(prefix)
         @ipv6_address_hints = ConnectionPlanner.regroup_addresses(@ipv6_address_hints, prefix)
         @ipv4_address_hints = ConnectionPlanner.regroup_addresses(@ipv4_address_hints, prefix)
         @selected_endpoints.map! { ConnectionPlanner.desynthesize_with_nat64_prefix(it, prefix) }
@@ -833,6 +815,18 @@ class HTTPClient
       @queried_hostnames = [HOST]
     end
 
+    def apply_nat64_prefix!(prefix)
+      return unless prefix
+
+      a_query_needed = !@query_record_types.include?(A_TYPE)
+      self.nat64_prefix = prefix
+      return unless a_query_needed
+
+      @queried_hostnames.each do |hostname|
+        @client.resolve_hostname_asynchronously!(A_TYPE, hostname)
+      end
+    end
+
     def nat64_prefix=(prefix)
       return if prefix.nil? || prefix == @nat64_prefix
 
@@ -850,7 +844,7 @@ class HTTPClient
           synthesized_address = Resolv::IPv6.create(synthesize_with_nat64_prefix(address).to_s)
           plan.selected_endpoint?(synthesized_address)
         end
-        plan.apply_nat64_prefix!(prefix)
+        plan.update_addresses_for_nat64!(prefix)
         next unless plan.ipv4_hints_pending
 
         plan.ipv4_hints_pending = false
