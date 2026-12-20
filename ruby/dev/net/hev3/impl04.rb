@@ -139,7 +139,7 @@ class HTTPClient
       waiting_wfds = @tcp_connecting_sockets.keys +
         @tls_handshaking_sockets.select { |_, direction| direction == :write }.keys
 
-      if waiting_rfds.empty? && waiting_wfds.empty?
+      if @tcp_connecting_sockets.empty? && @tls_handshaking_sockets.empty? && !wait_for_query_results?
         # No delay remains: try the next connection target without waiting for IO.
         next if ends_at.nil?
 
@@ -283,6 +283,14 @@ class HTTPClient
   end
 
   private
+
+  def wait_for_query_results?
+    if @nat64_discovery.pending? && @network_query_result_channel.waiting_for_last_result?
+      return @connection_planner.needs_nat64_prefix?
+    end
+
+    @network_query_result_channel.pending?
+  end
 
   def resolve_nat64_prefix_asynchronously!
     @nat64_discovery.start!
@@ -553,6 +561,10 @@ class HTTPClient
 
     def pending?
       @pending_count.positive?
+    end
+
+    def waiting_for_last_result?
+      @pending_count == 1 && @mutex.synchronize { @results.empty? }
     end
 
     def add(type, hostname, records: [], error: nil)
@@ -832,6 +844,10 @@ class HTTPClient
       else
         add_address_result(result)
       end
+    end
+
+    def needs_nat64_prefix?
+      !@query_record_types.include?(A_TYPE) || @nat64_retries.any?
     end
 
     def queue_nat64_retry(target)
