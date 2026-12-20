@@ -41,7 +41,7 @@ class HTTPClient
     @nat64_discovery = NAT64PrefixDiscovery.new(resolver: @resolver)
 
     @network_query_result_channel = NetworkQueryResultChannel.new
-    @hostname_resolution_threads = []
+    @network_query_threads = []
 
     @nat64_a_query_hostnames = []
 
@@ -278,23 +278,13 @@ class HTTPClient
   def resolve_hostname_asynchronously!(type, hostname = HOST)
     @nat64_a_query_hostnames << hostname if defer_a_query?(type, hostname)
 
-    @network_query_result_channel.expect_result
-
-    thread = Thread.new(type) do |type|
-      records =
-        if hostname == HOST && [AAAA_TYPE, A_TYPE].include?(type)
-          initial_getresources(type) # => HTTPClient#initial_getresources
-        else
-          @resolver.getresources(hostname, type)
-        end
-
-      @network_query_result_channel.add(type, hostname, records:)
-    rescue => e
-      @network_query_result_channel.add(type, hostname, error: e)
+    query_asynchronously!(type, hostname) do
+      if hostname == HOST && [AAAA_TYPE, A_TYPE].include?(type)
+        initial_getresources(type) # => HTTPClient#initial_getresources
+      else
+        @resolver.getresources(hostname, type)
+      end
     end
-
-    Thread.pass
-    @hostname_resolution_threads.push(thread)
   end
 
   private
@@ -308,18 +298,23 @@ class HTTPClient
   def resolve_nat64_prefix_asynchronously!
     @nat64_discovery.start!
 
-    # Keep the result notifier open even if all destination queries finish first.
+    query_asynchronously!(NAT64_PREFIX_RESULT, "ipv4only.arpa") do
+      [detect_nat64_prefix!]
+    end
+  end
+
+  def query_asynchronously!(type, hostname)
     @network_query_result_channel.expect_result
 
     thread = Thread.new do
-      prefix = detect_nat64_prefix!
-      @network_query_result_channel.add(NAT64_PREFIX_RESULT, "ipv4only.arpa", records: [prefix])
+      records = yield
+      @network_query_result_channel.add(type, hostname, records:)
     rescue => e
-      @network_query_result_channel.add(NAT64_PREFIX_RESULT, "ipv4only.arpa", error: e)
+      @network_query_result_channel.add(type, hostname, error: e)
     end
 
     Thread.pass
-    @hostname_resolution_threads.push(thread)
+    @network_query_threads.push(thread)
   end
 
   def resolve_hostname_with_nat64_prefix_asynchronously!(prefix)
@@ -422,8 +417,8 @@ class HTTPClient
       connections.clear
     end
 
-    @hostname_resolution_threads.each(&:exit)
-    @hostname_resolution_threads.each(&:join)
+    @network_query_threads.each(&:exit)
+    @network_query_threads.each(&:join)
     @network_query_result_channel.close_all
   end
 
