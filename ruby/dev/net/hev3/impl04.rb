@@ -1,3 +1,8 @@
+# v3-05の差分を取り込んだ。
+# 実装判断:
+#   - PREF64のDNS問い合わせを非同期で行う && IPv4経路で失敗した場合、アドレスリストの順に関わらずPREF64取得後再試行
+#   - デュアルスタック環境でもPREF64をDNS問い合わせする
+
 require "socket"
 require "resolv"
 require "openssl"
