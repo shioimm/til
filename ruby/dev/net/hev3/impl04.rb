@@ -897,10 +897,6 @@ class HTTPClient
 
           next unless address
 
-          if family == Socket::AF_INET && @nat64_prefix && !nat64_synthesis_excluded?(address)
-            address = synthesize_with_nat64_prefix(address)
-          end
-
           return [plan.ctx, address, hostname, plan.port]
         end
       end
