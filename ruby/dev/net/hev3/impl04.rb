@@ -78,12 +78,10 @@ class HTTPClient
       puts "[DEBUG] #{count}: @connection_planner #{@connection_planner.instance_variable_get(:@connection_plans)}" if DEBUG
       puts "[DEBUG] #{count}: resolution_delay_expires_at #{@resolution_delay_expires_at}" if DEBUG
 
-      if @connection_planner.connection_target_available?
-         && !@resolution_delay_expires_at
-         && !@connection_attempt_delay_expires_at
-
+      if !@resolution_delay_expires_at &&
+          !@connection_attempt_delay_expires_at &&
+          (target = @connection_planner.next_connection_target)
         @first_connection_attempted = true
-        target = @connection_planner.next_connection_target
         ctx, address, _hostname, port = target
         addrinfo = Addrinfo.tcp(address.to_s, port)
 
