@@ -18,6 +18,7 @@ class HTTPClient
   A_TYPE     = Resolv::DNS::Resource::IN::A
   HTTPS_TYPE = Resolv::DNS::Resource::IN::HTTPS
   NAT64_PREFIX_RESULT = :nat64_prefix_detected
+  NAT64_PREFIX_LENGTHS = [32, 40, 48, 56, 64, 96].freeze
 
   NAMESERVER = ["127.0.0.1", 5300]
   HOST = "localhost"
@@ -614,7 +615,6 @@ class HTTPClient
       IPAddr.new("192.0.0.170").to_i,
       IPAddr.new("192.0.0.171").to_i,
     ].freeze
-    NAT64_PREFIX_LENGTHS = [32, 40, 48, 56, 64, 96].freeze
 
     attr_reader :prefix
 
@@ -729,7 +729,7 @@ class HTTPClient
 
       prefix = IPAddr.new(nat64_prefix)
       prefix_len = prefix.prefix
-      return address unless prefix.ipv6? && [32, 40, 48, 56, 64, 96].include?(prefix_len)
+      return address unless prefix.ipv6? && NAT64_PREFIX_LENGTHS.include?(prefix_len)
       return address unless prefix.include?(ipv6_address)
 
       addr_int = AddrInt.new(ipv6_address.to_i)
