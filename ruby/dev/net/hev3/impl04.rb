@@ -722,7 +722,6 @@ class HTTPClient
 
     class ConnectionPlan
       attr_reader :rr, :port, :ctx
-      attr_accessor :ipv4_hints_pending
 
       def initialize(rr:, port:, ctx:, ipv6_address_hints:, ipv4_address_hints:, ipv4_hints_pending:)
         @rr = rr
@@ -739,7 +738,7 @@ class HTTPClient
       end
 
       def ipv4_address_hints
-        ipv4_hints_pending ? {} : @ipv4_address_hints
+        @ipv4_hints_pending ? {} : @ipv4_address_hints
       end
 
       def update_address_hints(resolved_types:)
@@ -780,6 +779,7 @@ class HTTPClient
         @ipv6_address_hints = ConnectionPlanner.regroup_addresses(@ipv6_address_hints, prefix)
         @ipv4_address_hints = ConnectionPlanner.regroup_addresses(@ipv4_address_hints, prefix)
         @selected_endpoints.map! { ConnectionPlanner.desynthesize_with_nat64_prefix(it, prefix) }
+        @ipv4_hints_pending = false
       end
 
       private
@@ -816,40 +816,14 @@ class HTTPClient
     end
 
     def apply_nat64_prefix!(prefix)
-      return unless prefix
-
-      a_query_needed = !@query_record_types.include?(A_TYPE)
-      self.nat64_prefix = prefix
-      return unless a_query_needed
-
-      @queried_hostnames.each do |hostname|
-        @client.resolve_hostname_asynchronously!(A_TYPE, hostname)
-      end
-    end
-
-    def nat64_prefix=(prefix)
       return if prefix.nil? || prefix == @nat64_prefix
 
       @nat64_prefix = prefix
-      @query_record_types << A_TYPE unless @query_record_types.include?(A_TYPE)
-      @resolved_addresses.each_value do |resolved|
-        resolved.transform_values! { ConnectionPlanner.regroup_addresses(it, prefix) }
-      end
 
-      @connection_plans.each do |(hostname, _priority, _https_rr), plan|
-        # Check for DNS64 addresses already tried before rewriting the selection history.
-        @nat64_retries.delete_if do |ctx, address, host, port|
-          next false unless ctx == plan.ctx && host == hostname && port == plan.port
-
-          synthesized_address = Resolv::IPv6.create(synthesize_with_nat64_prefix(address).to_s)
-          plan.selected_endpoint?(synthesized_address)
-        end
-        plan.update_addresses_for_nat64!(prefix)
-        next unless plan.ipv4_hints_pending
-
-        plan.ipv4_hints_pending = false
-        @name_resolution_status.mark_resolved(A_TYPE) if plan.ipv4_address_hints.any?
-      end
+      regroup_resolved_addresses!
+      discard_attempted_nat64_retries!
+      update_plans_for_nat64!
+      resolve_ipv4_addresses! unless @query_record_types.include?(A_TYPE)
     end
 
     def add(result)
@@ -913,6 +887,41 @@ class HTTPClient
     end
 
     private
+
+    def regroup_resolved_addresses!
+      @resolved_addresses.each_value do |resolved|
+        resolved.transform_values! { ConnectionPlanner.regroup_addresses(it, @nat64_prefix) }
+      end
+    end
+
+    # Check for DNS64 addresses already tried before rewriting the selection history.
+    def discard_attempted_nat64_retries!
+      return if @nat64_retries.empty?
+
+      @connection_plans.each do |(hostname, _priority, _https_rr), plan|
+        @nat64_retries.delete_if do |ctx, address, host, port|
+          next false unless ctx == plan.ctx && host == hostname && port == plan.port
+
+          synthesized_address = Resolv::IPv6.create(synthesize_with_nat64_prefix(address).to_s)
+          plan.selected_endpoint?(synthesized_address)
+        end
+      end
+    end
+
+    def update_plans_for_nat64!
+      @connection_plans.each_value do |plan|
+        plan.update_addresses_for_nat64!(@nat64_prefix)
+        @name_resolution_status.mark_resolved(A_TYPE) if plan.ipv4_address_hints.any?
+      end
+    end
+
+    def resolve_ipv4_addresses!
+      @query_record_types << A_TYPE
+
+      @queried_hostnames.each do |hostname|
+        @client.resolve_hostname_asynchronously!(A_TYPE, hostname)
+      end
+    end
 
     def add_https_result(result)
       if result.records.empty?
