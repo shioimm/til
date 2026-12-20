@@ -77,7 +77,8 @@ class HTTPClient
          && !@connection_attempt_delay_expires_at
 
         @first_connection_attempted = true
-        ctx, address, _hostname, port = @connection_planner.next_connection_target
+        target = @connection_planner.next_connection_target
+        ctx, address, _hostname, port = target
         addrinfo = Addrinfo.tcp(address.to_s, port)
 
         socket = Socket.new(addrinfo.afamily, Socket::SOCK_STREAM)
@@ -102,6 +103,13 @@ class HTTPClient
         rescue SystemCallError => e
           socket.close
           last_error = e
+
+          if e.is_a?(Errno::ENETUNREACH) &&
+              addrinfo.ipv4? &&
+              (@nat64_discovery.pending? || @nat64_discovery.prefix)
+            @connection_planner.queue_nat64_retry(target)
+          end
+
           # この時点で待機対象のIOがない場合無期限に待機する可能性があるため、
           # 未試行の候補がある場合は待機せずに次のエンドポイントを試す
           next if @connection_planner.connection_target_available?
@@ -219,7 +227,13 @@ class HTTPClient
 
           if result.type == NAT64_PREFIX_RESULT
             prefix = result.success? ? result.records.first : nil
-            resolve_hostname_with_nat64_prefix_asynchronously!(prefix) if prefix
+
+            if prefix
+              resolve_hostname_with_nat64_prefix_asynchronously!(prefix)
+            else
+              @connection_planner.discard_nat64_retries
+            end
+
             @nat64_discovery.complete!(prefix)
           else
             @connection_planner.add(result)
@@ -392,6 +406,8 @@ class HTTPClient
   end
 
   def cancel_pending_operations
+    @connection_planner.discard_nat64_retries
+
     [@tcp_connecting_sockets, @tls_handshaking_sockets].each do |connections|
       connections.each_key do |socket|
         close_socket(socket)
@@ -773,6 +789,10 @@ class HTTPClient
         !unselected_endpoint(family, resolved).nil?
       end
 
+      def selected_endpoint?(address)
+        @selected_endpoints.include?(address)
+      end
+
       def apply_nat64_prefix!(prefix)
         @ipv6_address_hints = ConnectionPlanner.regroup_addresses(@ipv6_address_hints, prefix)
         @ipv4_address_hints = ConnectionPlanner.regroup_addresses(@ipv4_address_hints, prefix)
@@ -790,7 +810,7 @@ class HTTPClient
           hints = (record_type == AAAA_TYPE) ? ipv6_address_hints : ipv4_address_hints
           addresses = resolved.fetch(record_type, hints).fetch(family, {})
 
-          address = addresses.each_value.find { !@selected_endpoints.include?(it) }
+          address = addresses.each_value.find { !selected_endpoint?(it) }
           return address if address
         end
 
@@ -810,6 +830,7 @@ class HTTPClient
       @name_resolution_status = NameResolutionStatus.new
       @client = client
       @nat64_prefix = nat64_prefix
+      @nat64_retries = []
       @alias_redirect_count = 0
       @alias_fallback_hostname = nil
       @queried_hostnames = [HOST]
@@ -825,6 +846,13 @@ class HTTPClient
       end
 
       @connection_plans.each do |(hostname, _priority, _https_rr), plan|
+        # Check for DNS64 addresses already tried before rewriting the selection history.
+        @nat64_retries.delete_if do |ctx, address, host, port|
+          next false unless ctx == plan.ctx && host == hostname && port == plan.port
+
+          synthesized_address = Resolv::IPv6.create(synthesize_with_nat64_prefix(address).to_s)
+          plan.selected_endpoint?(synthesized_address)
+        end
         plan.apply_nat64_prefix!(prefix)
         next unless plan.ipv4_hints_pending
 
@@ -841,7 +869,27 @@ class HTTPClient
       end
     end
 
+    def queue_nat64_retry(target)
+      _, address, _ = target
+      return if nat64_synthesis_excluded?(address)
+
+      @nat64_retries << target
+    end
+
+    def discard_nat64_retries
+      @nat64_retries.clear
+    end
+
     def next_connection_target
+      # 先にIPv4経路を試して失敗 -> NAT64 prefixを取得して再試行できるようになったもの
+      # リストと無関係に接続試行することになるけど、
+      # NAT64 prefixを非同期で取得する仕様自体が実装判断なので実装上の事情に合わせている
+      # (NAT64 prefixを取得済みの場合は即時合成した方がいいかもしれないが検討中...)
+      if @nat64_prefix && @nat64_retries.any?
+        ctx, address, hostname, port = @nat64_retries.shift
+        return [ctx, synthesize_with_nat64_prefix(address), hostname, port]
+      end
+
       ordered_plans.each do |(hostname, _priority, _https_rr), plan|
         resolved = fetch_addresses(hostname)
         precedences(plan.last_family).each do |family|
@@ -869,6 +917,8 @@ class HTTPClient
     end
 
     def connection_target_available?
+      return true if @nat64_prefix && @nat64_retries.any?
+
       @connection_plans.any? { |key, plan|
         resolved = fetch_addresses(key.first)
         [Socket::AF_INET6, Socket::AF_INET].any? { |family| plan.endpoint_available?(family, resolved) }
