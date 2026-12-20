@@ -741,7 +741,7 @@ class HTTPClient
     end
 
     class ConnectionPlan
-      attr_reader :rr, :port, :ctx, :last_family
+      attr_reader :rr, :port, :ctx
       attr_accessor :ipv4_hints_pending
 
       def initialize(rr:, port:, ctx:, ipv6_address_hints:, ipv4_address_hints:, ipv4_hints_pending:)
@@ -752,7 +752,6 @@ class HTTPClient
         @ipv4_address_hints = ipv4_address_hints
         @ipv4_hints_pending = ipv4_hints_pending
         @selected_endpoints = []
-        @last_family = nil
       end
 
       def ipv6_address_hints
@@ -779,8 +778,14 @@ class HTTPClient
         return unless address
 
         @selected_endpoints << address
-        @last_family = family
         address
+      end
+
+      def last_family
+        case @selected_endpoints.last
+        when Resolv::IPv4 then Socket::AF_INET
+        when Resolv::IPv6 then Socket::AF_INET6
+        end
       end
 
       def endpoint_available?(family, resolved)
@@ -795,10 +800,6 @@ class HTTPClient
         @ipv6_address_hints = ConnectionPlanner.regroup_addresses(@ipv6_address_hints, prefix)
         @ipv4_address_hints = ConnectionPlanner.regroup_addresses(@ipv4_address_hints, prefix)
         @selected_endpoints.map! { ConnectionPlanner.desynthesize_with_nat64_prefix(it, prefix) }
-
-        if (last_address = @selected_endpoints.last)
-          @last_family = last_address.is_a?(Resolv::IPv4) ? Socket::AF_INET : Socket::AF_INET6
-        end
       end
 
       private
