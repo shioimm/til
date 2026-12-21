@@ -1,3 +1,8 @@
+# v3-05の差分を取り込んだ。
+# 実装判断:
+#   - PREF64のDNS問い合わせを非同期で行う && IPv4経路で失敗した場合、アドレスリストの順に関わらずPREF64取得後再試行
+#   - デュアルスタック環境でもPREF64をDNS問い合わせする
+
 require "socket"
 require "resolv"
 require "openssl"
@@ -13,6 +18,7 @@ class HTTPClient
   A_TYPE     = Resolv::DNS::Resource::IN::A
   HTTPS_TYPE = Resolv::DNS::Resource::IN::HTTPS
   NAT64_PREFIX_RESULT = :nat64_prefix_detected
+  NAT64_PREFIX_LENGTHS = [32, 40, 48, 56, 64, 96].freeze
 
   NAMESERVER = ["127.0.0.1", 5300]
   HOST = "localhost"
@@ -36,9 +42,7 @@ class HTTPClient
     @nat64_discovery = NAT64PrefixDiscovery.new(resolver: @resolver)
 
     @network_query_result_channel = NetworkQueryResultChannel.new
-    @hostname_resolution_threads = []
-
-    @nat64_a_query_hostnames = []
+    @network_query_threads = []
 
     @connection_planner = ConnectionPlanner.new(record_types, self, origin_port: @port)
 
@@ -56,7 +60,7 @@ class HTTPClient
   def run
     now = current_clock_time
 
-    resolve_nat64_prefix_asynchronously! if address_synthesis_needed?
+    resolve_nat64_prefix_asynchronously! if ipv6_reachable?
 
     @connection_planner.query_record_types.each do |type|
       resolve_hostname_asynchronously!(type)
@@ -72,52 +76,45 @@ class HTTPClient
       puts "[DEBUG] #{count}: @connection_planner #{@connection_planner.instance_variable_get(:@connection_plans)}" if DEBUG
       puts "[DEBUG] #{count}: resolution_delay_expires_at #{@resolution_delay_expires_at}" if DEBUG
 
-      if @connection_planner.connection_target_available?
-         && !@resolution_delay_expires_at
-         && !@connection_attempt_delay_expires_at
-
+      if !@resolution_delay_expires_at &&
+          !@connection_attempt_delay_expires_at &&
+          (target = @connection_planner.next_connection_target)
         @first_connection_attempted = true
-        ctx, address, _hostname, port = @connection_planner.next_connection_target
+        ctx, address, _hostname, port = target
         addrinfo = Addrinfo.tcp(address.to_s, port)
 
-        if !@use_ssl &&
-           !@connection_planner.connection_target_available? &&
-           @tcp_connecting_sockets.empty? &&
-           !@network_query_result_channel.pending?
-          begin
-            @tcp_connected_socket = addrinfo.connect
-            break
-          rescue SystemCallError => e
-            last_error = e
-            raise last_error
-          end
-        else
-          socket = Socket.new(addrinfo.afamily, Socket::SOCK_STREAM)
-          begin
-            socket.connect_nonblock(addrinfo)
-            if @use_ssl
-              if (error = nonblocking_connect_with_tls(socket, ctx))
-                last_error = error
-                next
-              end
-
-              break if @tls_connected_socket
-
-              @connection_attempt_delay_expires_at = now + CONNECTION_ATTEMPT_DELAY
-            else
-              @tcp_connected_socket = socket
-              break
+        socket = Socket.new(addrinfo.afamily, Socket::SOCK_STREAM)
+        begin
+          socket.connect_nonblock(addrinfo)
+          if @use_ssl
+            if (error = nonblocking_connect_with_tls(socket, ctx))
+              last_error = error
+              next
             end
-          rescue IO::WaitWritable
+
+            break if @tls_connected_socket
+
             @connection_attempt_delay_expires_at = now + CONNECTION_ATTEMPT_DELAY
-            @tcp_connecting_sockets[socket] = [ctx, addrinfo]
-          rescue SystemCallError => e
-            socket.close
-            last_error = e
-            # この時点で待機対象のIOがない場合無期限に待機する可能性があるため、
-            # 未試行の候補がある場合は待機せずに次のエンドポイントを試す
-            next if @connection_planner.connection_target_available?
+          else
+            @tcp_connected_socket = socket
+            break
           end
+        rescue IO::WaitWritable
+          @connection_attempt_delay_expires_at = now + CONNECTION_ATTEMPT_DELAY
+          @tcp_connecting_sockets[socket] = [ctx, addrinfo]
+        rescue SystemCallError => e
+          socket.close
+          last_error = e
+
+          if e.is_a?(Errno::ENETUNREACH) &&
+              addrinfo.ipv4? &&
+              (@nat64_discovery.pending? || @nat64_discovery.prefix)
+            @connection_planner.queue_nat64_retry(target)
+          end
+
+          # この時点で待機対象のIOがない場合無期限に待機する可能性があるため、
+          # 未試行の候補がある場合は待機せずに次のエンドポイントを試す
+          next if @connection_planner.connection_target_available?
         end
       end
 
@@ -142,7 +139,7 @@ class HTTPClient
       waiting_wfds = @tcp_connecting_sockets.keys +
         @tls_handshaking_sockets.select { |_, direction| direction == :write }.keys
 
-      if waiting_rfds.empty? && waiting_wfds.empty?
+      if @tcp_connecting_sockets.empty? && @tls_handshaking_sockets.empty? && !wait_for_query_results?
         # No delay remains: try the next connection target without waiting for IO.
         next if ends_at.nil?
 
@@ -231,7 +228,15 @@ class HTTPClient
           raise result.error if result.unexpected_error?
 
           if result.type == NAT64_PREFIX_RESULT
-            resolve_hostname_with_nat64_prefix_asynchronously!(result.success? ? result.records.first : nil)
+            prefix = result.success? ? result.records.first : nil
+
+            if prefix
+              @connection_planner.apply_nat64_prefix!(prefix)
+            else
+              @connection_planner.discard_nat64_retries
+            end
+
+            @nat64_discovery.complete!(prefix)
           else
             @connection_planner.add(result)
             last_error = result.error unless result.success?
@@ -268,56 +273,45 @@ class HTTPClient
   end
 
   def resolve_hostname_asynchronously!(type, hostname = HOST)
-    if address_synthesis_needed?
-      if [AAAA_TYPE, A_TYPE].include?(type) && !@nat64_a_query_hostnames.include?(hostname)
-        @nat64_a_query_hostnames << hostname
+    query_asynchronously!(type, hostname) do
+      if hostname == HOST && [AAAA_TYPE, A_TYPE].include?(type)
+        initial_getresources(type) # => HTTPClient#initial_getresources
+      else
+        @resolver.getresources(hostname, type)
       end
     end
+  end
 
+  private
+
+  def wait_for_query_results?
+    if @nat64_discovery.pending? && @network_query_result_channel.waiting_for_last_result?
+      return @connection_planner.needs_nat64_prefix?
+    end
+
+    @network_query_result_channel.pending?
+  end
+
+  def resolve_nat64_prefix_asynchronously!
+    @nat64_discovery.start!
+
+    query_asynchronously!(NAT64_PREFIX_RESULT, "ipv4only.arpa") do
+      [detect_nat64_prefix!]
+    end
+  end
+
+  def query_asynchronously!(type, hostname)
     @network_query_result_channel.expect_result
 
-    thread = Thread.new(type) do |type|
-      records =
-        if hostname == HOST && [AAAA_TYPE, A_TYPE].include?(type)
-          initial_getresources(type) # => HTTPClient#initial_getresources
-        else
-          @resolver.getresources(hostname, type)
-        end
-
+    thread = Thread.new do
+      records = yield
       @network_query_result_channel.add(type, hostname, records:)
     rescue => e
       @network_query_result_channel.add(type, hostname, error: e)
     end
 
     Thread.pass
-    @hostname_resolution_threads.push(thread)
-  end
-
-  private
-
-  def resolve_nat64_prefix_asynchronously!
-    # Keep the result notifier open even if all destination queries finish first.
-    @network_query_result_channel.expect_result
-
-    thread = Thread.new do
-      prefix = detect_nat64_prefix!
-      @network_query_result_channel.add(NAT64_PREFIX_RESULT, "ipv4only.arpa", records: [prefix])
-    rescue => e
-      @network_query_result_channel.add(NAT64_PREFIX_RESULT, "ipv4only.arpa", error: e)
-    end
-
-    Thread.pass
-    @hostname_resolution_threads.push(thread)
-  end
-
-  def resolve_hostname_with_nat64_prefix_asynchronously!(prefix)
-    return unless prefix
-
-    @connection_planner.nat64_prefix = prefix
-
-    @nat64_a_query_hostnames.each do |hostname|
-      resolve_hostname_asynchronously!(A_TYPE, hostname)
-    end
+    @network_query_threads.push(thread)
   end
 
   def request(socket)
@@ -403,6 +397,8 @@ class HTTPClient
   end
 
   def cancel_pending_operations
+    @connection_planner.discard_nat64_retries
+
     [@tcp_connecting_sockets, @tls_handshaking_sockets].each do |connections|
       connections.each_key do |socket|
         close_socket(socket)
@@ -410,8 +406,8 @@ class HTTPClient
       connections.clear
     end
 
-    @hostname_resolution_threads.each(&:exit)
-    @hostname_resolution_threads.each(&:join)
+    @network_query_threads.each(&:exit)
+    @network_query_threads.each(&:join)
     @network_query_result_channel.close_all
   end
 
@@ -434,10 +430,6 @@ class HTTPClient
     else
       raise "no network connectivity"
     end
-  end
-
-  def address_synthesis_needed?
-    ipv6_reachable? && !ipv4_reachable?
   end
 
   def ipv4_reachable?
@@ -571,6 +563,10 @@ class HTTPClient
       @pending_count.positive?
     end
 
+    def waiting_for_last_result?
+      @pending_count == 1 && @mutex.synchronize { @results.empty? }
+    end
+
     def add(type, hostname, records: [], error: nil)
       @mutex.synchronize do
         @results.push ResolutionResult.new(type:, hostname:, records:, error:)
@@ -611,18 +607,35 @@ class HTTPClient
       IPAddr.new("192.0.0.170").to_i,
       IPAddr.new("192.0.0.171").to_i,
     ].freeze
-    NAT64_PREFIX_LENGTHS = [32, 40, 48, 56, 64, 96].freeze
 
     attr_reader :prefix
 
     def initialize(resolver:)
       @resolver = resolver
       @prefix = nil
+      @status = :not_started
+    end
+
+    def start!
+      @status = :pending
+    end
+
+    def pending?
+      @status == :pending
     end
 
     def discover!
       records = @resolver.getresources("ipv4only.arpa", AAAA_TYPE)
-      @prefix = extract_prefix!(records)
+      extract_prefix!(records)
+    end
+
+    def complete!(prefix)
+      @prefix = prefix
+      @status = :completed
+    end
+
+    def completed?
+      @status == :completed
     end
 
     private
@@ -708,7 +721,7 @@ class HTTPClient
 
       prefix = IPAddr.new(nat64_prefix)
       prefix_len = prefix.prefix
-      return address unless prefix.ipv6? && [32, 40, 48, 56, 64, 96].include?(prefix_len)
+      return address unless prefix.ipv6? && NAT64_PREFIX_LENGTHS.include?(prefix_len)
       return address unless prefix.include?(ipv6_address)
 
       addr_int = AddrInt.new(ipv6_address.to_i)
@@ -720,8 +733,7 @@ class HTTPClient
     end
 
     class ConnectionPlan
-      attr_reader :rr, :port, :ctx, :last_family
-      attr_accessor :ipv4_hints_pending
+      attr_reader :rr, :port, :ctx
 
       def initialize(rr:, port:, ctx:, ipv6_address_hints:, ipv4_address_hints:, ipv4_hints_pending:)
         @rr = rr
@@ -731,7 +743,6 @@ class HTTPClient
         @ipv4_address_hints = ipv4_address_hints
         @ipv4_hints_pending = ipv4_hints_pending
         @selected_endpoints = []
-        @last_family = nil
       end
 
       def ipv6_address_hints
@@ -739,7 +750,7 @@ class HTTPClient
       end
 
       def ipv4_address_hints
-        ipv4_hints_pending ? {} : @ipv4_address_hints
+        @ipv4_hints_pending ? {} : @ipv4_address_hints
       end
 
       def update_address_hints(resolved_types:)
@@ -758,22 +769,29 @@ class HTTPClient
         return unless address
 
         @selected_endpoints << address
-        @last_family = family
         address
+      end
+
+      def last_family
+        case @selected_endpoints.last
+        when Resolv::IPv4 then Socket::AF_INET
+        when Resolv::IPv6 then Socket::AF_INET6
+        end
       end
 
       def endpoint_available?(family, resolved)
         !unselected_endpoint(family, resolved).nil?
       end
 
-      def apply_nat64_prefix!(prefix)
+      def selected_endpoint?(address)
+        @selected_endpoints.include?(address)
+      end
+
+      def update_addresses_for_nat64!(prefix)
         @ipv6_address_hints = ConnectionPlanner.regroup_addresses(@ipv6_address_hints, prefix)
         @ipv4_address_hints = ConnectionPlanner.regroup_addresses(@ipv4_address_hints, prefix)
         @selected_endpoints.map! { ConnectionPlanner.desynthesize_with_nat64_prefix(it, prefix) }
-
-        if (last_address = @selected_endpoints.last)
-          @last_family = last_address.is_a?(Resolv::IPv4) ? Socket::AF_INET : Socket::AF_INET6
-        end
+        @ipv4_hints_pending = false
       end
 
       private
@@ -783,7 +801,7 @@ class HTTPClient
           hints = (record_type == AAAA_TYPE) ? ipv6_address_hints : ipv4_address_hints
           addresses = resolved.fetch(record_type, hints).fetch(family, {})
 
-          address = addresses.each_value.find { !@selected_endpoints.include?(it) }
+          address = addresses.each_value.find { !selected_endpoint?(it) }
           return address if address
         end
 
@@ -803,27 +821,21 @@ class HTTPClient
       @name_resolution_status = NameResolutionStatus.new
       @client = client
       @nat64_prefix = nat64_prefix
+      @nat64_retries = []
       @alias_redirect_count = 0
       @alias_fallback_hostname = nil
       @queried_hostnames = [HOST]
     end
 
-    def nat64_prefix=(prefix)
+    def apply_nat64_prefix!(prefix)
       return if prefix.nil? || prefix == @nat64_prefix
 
       @nat64_prefix = prefix
-      @query_record_types << A_TYPE unless @query_record_types.include?(A_TYPE)
-      @resolved_addresses.each_value do |resolved|
-        resolved.transform_values! { ConnectionPlanner.regroup_addresses(it, prefix) }
-      end
 
-      @connection_plans.each do |(hostname, _priority, _https_rr), plan|
-        plan.apply_nat64_prefix!(prefix)
-        next unless plan.ipv4_hints_pending
-
-        plan.ipv4_hints_pending = false
-        @name_resolution_status.mark_resolved(A_TYPE) if plan.ipv4_address_hints.any?
-      end
+      regroup_resolved_addresses!
+      discard_attempted_nat64_retries!
+      update_plans_for_nat64!
+      resolve_ipv4_addresses! unless @query_record_types.include?(A_TYPE)
     end
 
     def add(result)
@@ -834,17 +846,37 @@ class HTTPClient
       end
     end
 
+    def needs_nat64_prefix?
+      !@query_record_types.include?(A_TYPE) || @nat64_retries.any?
+    end
+
+    def queue_nat64_retry(target)
+      _, address, _ = target
+      return if nat64_synthesis_excluded?(address)
+
+      @nat64_retries << target
+    end
+
+    def discard_nat64_retries
+      @nat64_retries.clear
+    end
+
     def next_connection_target
+      # 先にIPv4経路を試して失敗 -> NAT64 prefixを取得して再試行できるようになったもの
+      # リストと無関係に接続試行することになるけど、
+      # NAT64 prefixを非同期で取得する仕様自体が実装判断なので実装上の事情に合わせている
+      # (NAT64 prefixを取得済みの場合は即時合成した方がいいかもしれないが検討中...)
+      if @nat64_prefix && @nat64_retries.any?
+        ctx, address, hostname, port = @nat64_retries.shift
+        return [ctx, synthesize_with_nat64_prefix(address), hostname, port]
+      end
+
       ordered_plans.each do |(hostname, _priority, _https_rr), plan|
         resolved = fetch_addresses(hostname)
         precedences(plan.last_family).each do |family|
           address = plan.next_endpoint(family, resolved)
 
           next unless address
-
-          if family == Socket::AF_INET && @nat64_prefix && !nat64_synthesis_excluded?(address)
-            address = synthesize_with_nat64_prefix(address)
-          end
 
           return [plan.ctx, address, hostname, plan.port]
         end
@@ -862,6 +894,8 @@ class HTTPClient
     end
 
     def connection_target_available?
+      return true if @nat64_prefix && @nat64_retries.any?
+
       @connection_plans.any? { |key, plan|
         resolved = fetch_addresses(key.first)
         [Socket::AF_INET6, Socket::AF_INET].any? { |family| plan.endpoint_available?(family, resolved) }
@@ -869,6 +903,41 @@ class HTTPClient
     end
 
     private
+
+    def regroup_resolved_addresses!
+      @resolved_addresses.each_value do |resolved|
+        resolved.transform_values! { ConnectionPlanner.regroup_addresses(it, @nat64_prefix) }
+      end
+    end
+
+    # Check for DNS64 addresses already tried before rewriting the selection history.
+    def discard_attempted_nat64_retries!
+      return if @nat64_retries.empty?
+
+      @connection_plans.each do |(hostname, _priority, _https_rr), plan|
+        @nat64_retries.delete_if do |ctx, address, host, port|
+          next false unless ctx == plan.ctx && host == hostname && port == plan.port
+
+          synthesized_address = Resolv::IPv6.create(synthesize_with_nat64_prefix(address).to_s)
+          plan.selected_endpoint?(synthesized_address)
+        end
+      end
+    end
+
+    def update_plans_for_nat64!
+      @connection_plans.each_value do |plan|
+        plan.update_addresses_for_nat64!(@nat64_prefix)
+        @name_resolution_status.mark_resolved(A_TYPE) if plan.ipv4_address_hints.any?
+      end
+    end
+
+    def resolve_ipv4_addresses!
+      @query_record_types << A_TYPE
+
+      @queried_hostnames.each do |hostname|
+        @client.resolve_hostname_asynchronously!(A_TYPE, hostname)
+      end
+    end
 
     def add_https_result(result)
       if result.records.empty?
