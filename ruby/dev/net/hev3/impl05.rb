@@ -432,6 +432,21 @@ class HTTPClient
     end
   end
 
+  def available_address_families
+    @available_address_families ||= Socket.getifaddrs.filter_map { |ifaddr|
+      next if (ifaddr.flags & Socket::IFF_UP).zero?
+      next if (ifaddr.flags & Socket::IFF_LOOPBACK).positive?
+
+      addr = ifaddr.addr
+      next unless addr&.ip?
+
+      ip = IPAddr.new(addr.ip_address)
+      next if ip.to_i.zero? || ip.loopback? || ip.link_local?
+
+      addr.afamily
+    }.uniq
+  end
+
   def ipv4_reachable?
     return @ipv4_reachable if !@ipv4_reachable.nil?
 
