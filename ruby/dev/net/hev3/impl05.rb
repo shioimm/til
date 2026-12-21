@@ -1,7 +1,8 @@
-# v3-05の差分を取り込んだ。
 # 実装判断:
-#   - PREF64のDNS問い合わせを非同期で行う && IPv4経路で失敗した場合、アドレスリストの順に関わらずPREF64取得後再試行
-#   - デュアルスタック環境でもPREF64をDNS問い合わせする
+#   - IPv6/IPv4接続性確認をUDPSocket#connectではなくSocket.getifaddrsで行うようにした
+#     - Google Public DNSへの経路がなくても実際の宛先に対しては経路がある場合があった
+#     - Google Public DNSへの問い合わせに依存しているのは違和感があった
+#     - 経路の確認は実際の接続時にTCPSocket#connect_nonblockで行う
 
 require "socket"
 require "resolv"
@@ -440,7 +441,7 @@ class HTTPClient
       addr = ifaddr.addr
       next unless addr&.ip?
 
-      ip = IPAddr.new(addr.ip_address)
+      ip = IPAddr.new(addr.ip_address.partition("%").first)
       next if ip.to_i.zero? || ip.loopback? || ip.link_local?
 
       addr.afamily
