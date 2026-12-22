@@ -1,7 +1,8 @@
-# v3-05の差分を取り込んだ。
 # 実装判断:
-#   - PREF64のDNS問い合わせを非同期で行う && IPv4経路で失敗した場合、アドレスリストの順に関わらずPREF64取得後再試行
-#   - デュアルスタック環境でもPREF64をDNS問い合わせする
+#   - IPv6/IPv4接続性確認をUDPSocket#connectではなくSocket.getifaddrsで行うようにした
+#     - Google Public DNSへの経路がなくても実際の宛先に対しては経路がある場合があった
+#     - Google Public DNSへの問い合わせに依存しているのは違和感があった
+#     - 経路の確認は実際の接続時にTCPSocket#connect_nonblockで行う
 
 require "socket"
 require "resolv"
@@ -31,12 +32,12 @@ class HTTPClient
     self.new(**options).run
   end
 
-  def initialize(ipv4_connectivity: nil, ipv6_connectivity: nil)
+  def initialize(ipv4_address_available: nil, ipv6_address_available: nil)
     @use_ssl = ARGV[0] == "https"
     @port = @use_ssl ? HTTPS_PORT : HTTP_PORT
 
-    @ipv4_reachable = ipv4_connectivity
-    @ipv6_reachable = ipv6_connectivity
+    @ipv4_address_available = ipv4_address_available
+    @ipv6_address_available = ipv6_address_available
 
     @resolver = Resolv::DNS.new(nameserver_port: [NAMESERVER], raise_timeout_errors: true)
     @nat64_discovery = NAT64PrefixDiscovery.new(resolver: @resolver)
@@ -60,7 +61,7 @@ class HTTPClient
   def run
     now = current_clock_time
 
-    resolve_nat64_prefix_asynchronously! if ipv6_reachable?
+    resolve_nat64_prefix_asynchronously! if ipv6_address_available?
 
     @connection_planner.query_record_types.each do |type|
       resolve_hostname_asynchronously!(type)
@@ -421,50 +422,42 @@ class HTTPClient
   end
 
   def record_types
-    if ipv6_reachable? && ipv4_reachable?
+    if ipv6_address_available? && ipv4_address_available?
       [HTTPS_TYPE, AAAA_TYPE, A_TYPE]
-    elsif ipv6_reachable?
+    elsif ipv6_address_available?
       [HTTPS_TYPE, AAAA_TYPE]
-    elsif ipv4_reachable?
+    elsif ipv4_address_available?
       [HTTPS_TYPE, A_TYPE]
     else
-      raise "no network connectivity"
+      raise "no available IP addresses"
     end
   end
 
-  def ipv4_reachable?
-    return @ipv4_reachable if !@ipv4_reachable.nil?
+  def available_address_families
+    @available_address_families ||= Socket.getifaddrs.filter_map { |ifaddr|
+      next if (ifaddr.flags & Socket::IFF_UP).zero?
+      next if (ifaddr.flags & Socket::IFF_LOOPBACK).positive?
 
-    @ipv4_reachable =
-      begin
-        socket = UDPSocket.new(Socket::AF_INET)
-        socket.connect("8.8.8.8", 443)
+      addr = ifaddr.addr
+      next unless addr&.ip?
 
-        n = IPAddr.new(socket.local_address.ip_address).to_i
-        # 0.0.0.0, 127.0.0.0/8, 169.254.0.0/16
-        n != 0 && (n & 0xff000000) != 0x7f000000 && (n & 0xffff0000) != 0xa9fe0000
-      rescue SystemCallError, SocketError
-        false
-      ensure
-        socket&.close
-      end
+      ip = IPAddr.new(addr.ip_address.partition("%").first)
+      next if ip.to_i.zero? || ip.loopback? || ip.link_local?
+
+      addr.afamily
+    }.uniq
   end
 
-  def ipv6_reachable?
-    return @ipv6_reachable if !@ipv6_reachable.nil?
+  def ipv4_address_available?
+    return @ipv4_address_available unless @ipv4_address_available.nil?
 
-    @ipv6_reachable = begin
-      socket = UDPSocket.new(Socket::AF_INET6)
-      socket.connect("2001:4860:4860::8888", 443)
+    available_address_families.include?(Socket::AF_INET)
+  end
 
-      n = IPAddr.new(socket.local_address.ip_address).to_i
-      # ::, ::1, fe80::/10
-      n != 0 && n != 1 && (n >> 118) != 0x3fa
-    rescue SystemCallError, SocketError
-      false
-    ensure
-      socket&.close
-    end
+  def ipv6_address_available?
+    return @ipv6_address_available unless @ipv6_address_available.nil?
+
+    available_address_families.include?(Socket::AF_INET6)
   end
 
   def detect_nat64_prefix!
