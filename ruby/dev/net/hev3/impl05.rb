@@ -296,7 +296,7 @@ class HTTPClient
   def resolve_nat64_prefix_asynchronously!
     @nat64_discovery.start!
 
-    query_asynchronously!(NAT64_PREFIX_RESULT, "ipv4only.arpa") do
+    query_asynchronously!(NAT64_PREFIX_RESULT, NAT64PrefixDiscovery::WELL_KNOWN_HOSTNAME) do
       [detect_nat64_prefix!]
     end
   end
@@ -601,6 +601,8 @@ class HTTPClient
   end
 
   class NAT64PrefixDiscovery
+    WELL_KNOWN_HOSTNAME = "ipv4only.arpa"
+
     WELL_KNOWN_IPV4_ADDRESSES = [
       IPAddr.new("192.0.0.170").to_i,
       IPAddr.new("192.0.0.171").to_i,
@@ -623,7 +625,7 @@ class HTTPClient
     end
 
     def discover!
-      records = @resolver.getresources("ipv4only.arpa", AAAA_TYPE)
+      records = @resolver.getresources(WELL_KNOWN_HOSTNAME, AAAA_TYPE)
       extract_prefix!(records)
     end
 

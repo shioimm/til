@@ -307,7 +307,8 @@ class HTTPClient
   def resolve_nat64_prefix_asynchronously!
     @nat64_discovery.start! # => NAT64PrefixDiscovery#start! @nat64_discoveryのステータスを:pendingにする
 
-    query_asynchronously!(NAT64_PREFIX_RESULT, "ipv4only.arpa") do # => HTTPClient#query_asynchronously!
+    query_asynchronously!(NAT64_PREFIX_RESULT, NAT64PrefixDiscovery::WELL_KNOWN_HOSTNAME) do
+      # => HTTPClient#query_asynchronously!
       [detect_nat64_prefix!] # => HTTPClient#detect_nat64_prefix!
     end
   end
@@ -629,6 +630,8 @@ class HTTPClient
   end
 
   class NAT64PrefixDiscovery
+    WELL_KNOWN_HOSTNAME = "ipv4only.arpa"
+
     WELL_KNOWN_IPV4_ADDRESSES = [
       IPAddr.new("192.0.0.170").to_i,
       IPAddr.new("192.0.0.171").to_i,
@@ -654,7 +657,7 @@ class HTTPClient
 
     # NAT64PrefixDiscovery#discover!
     def discover!
-      records = @resolver.getresources("ipv4only.arpa", AAAA_TYPE) # ipv4only.arpaのAAAAレコードを問い合わせる
+      records = @resolver.getresources(WELL_KNOWN_HOSTNAME, AAAA_TYPE) # ipv4only.arpaのAAAAレコードを問い合わせる
       extract_prefix!(records) # => NAT64PrefixDiscovery#extract_prefix! PREF64を抽出
     end
 
