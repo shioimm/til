@@ -566,7 +566,8 @@ class HTTPClient
 
     def add(type, hostname, records: [], error: nil)
       @mutex.synchronize do
-        @results.push ResolutionResult.new(type:, hostname:, records:, error:)
+        result = ResolutionResult.new(type:, hostname:, records:, error:)
+        @results.push(result)
         @wpipe.putc(HOSTNAME_RESOLUTION_QUEUE_UPDATED) unless @wpipe.closed?
       rescue Errno::EPIPE
         # rpipe is closed
