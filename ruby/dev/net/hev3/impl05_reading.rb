@@ -61,15 +61,17 @@ class HTTPClient
     @tcp_connected_socket = nil
     @tls_connected_socket = nil
 
-    @first_connection_attempted = false # 最初の接続試行開始後、Resolution Delayが再設定されることを防ぐために必要
+    @first_connection_attempted = false # 最初の接続試行開始後、Resolution Delayが再設定されることを防ぐ
     @resolution_delay_expires_at = nil
     @connection_attempt_delay_expires_at = nil
   end
 
   def run
-    now = current_clock_time
+    now = current_clock_time # Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
     resolve_nat64_prefix_asynchronously! if ipv6_address_available?
+    # => HTTPClient#ipv6_address_available?
+    # => HTTPClient#resolve_nat64_prefix_asynchronously! WIP
 
     @connection_planner.query_record_types.each do |type|
       resolve_hostname_asynchronously!(type)
@@ -441,31 +443,41 @@ class HTTPClient
     end
   end
 
+  # HTTPClient#ipv4_address_available?
+  def ipv4_address_available?
+    if @ipv4_address_available.nil?
+      available_address_families.include?(Socket::AF_INET) # => HTTPClient#available_address_families
+    else
+      # 渡された設定値がある場合はそのまま利用
+      @ipv4_address_available
+    end
+  end
+
+  # HTTPClient#ipv6_address_available?
+  def ipv6_address_available?
+    if @ipv6_address_available.nil?
+      available_address_families.include?(Socket::AF_INET6) # => HTTPClient#available_address_families
+    else
+      # 渡された設定値がある場合はそのまま利用
+      @ipv6_address_available
+    end
+  end
+
+  # HTTPClient#available_address_families
   def available_address_families
+    # ネットワークインターフェースのアドレス情報を取得
     @available_address_families ||= Socket.getifaddrs.filter_map { |ifaddr|
-      next if (ifaddr.flags & Socket::IFF_UP).zero?
-      next if (ifaddr.flags & Socket::IFF_LOOPBACK).positive?
+      next if (ifaddr.flags & Socket::IFF_UP).zero? # 無効なインターフェースを除外
+      next if (ifaddr.flags & Socket::IFF_LOOPBACK).positive? # ループバックインターフェースを除外
 
       addr = ifaddr.addr
-      next unless addr&.ip?
+      next unless addr&.ip? # IPアドレスが設定されていないインターフェースを除外
 
       ip = IPAddr.new(addr.ip_address.partition("%").first)
-      next if ip.to_i.zero? || ip.loopback? || ip.link_local?
+      next if ip.to_i.zero? || ip.loopback? || ip.link_local? # 未指定・ループバック・リンクローカルアドレスを除外
 
-      addr.afamily
+      addr.afamily # アドレスファミリを取得
     }.uniq
-  end
-
-  def ipv4_address_available?
-    return @ipv4_address_available unless @ipv4_address_available.nil?
-
-    available_address_families.include?(Socket::AF_INET)
-  end
-
-  def ipv6_address_available?
-    return @ipv6_address_available unless @ipv6_address_available.nil?
-
-    available_address_families.include?(Socket::AF_INET6)
   end
 
   def detect_nat64_prefix!

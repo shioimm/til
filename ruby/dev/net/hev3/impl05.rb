@@ -433,6 +433,22 @@ class HTTPClient
     end
   end
 
+  def ipv4_address_available?
+    if @ipv4_address_available.nil?
+      available_address_families.include?(Socket::AF_INET)
+    else
+      @ipv4_address_available
+    end
+  end
+
+  def ipv6_address_available?
+    if @ipv6_address_available.nil?
+      available_address_families.include?(Socket::AF_INET6)
+    else
+      @ipv6_address_available
+    end
+  end
+
   def available_address_families
     @available_address_families ||= Socket.getifaddrs.filter_map { |ifaddr|
       next if (ifaddr.flags & Socket::IFF_UP).zero?
@@ -446,18 +462,6 @@ class HTTPClient
 
       addr.afamily
     }.uniq
-  end
-
-  def ipv4_address_available?
-    return @ipv4_address_available unless @ipv4_address_available.nil?
-
-    available_address_families.include?(Socket::AF_INET)
-  end
-
-  def ipv6_address_available?
-    return @ipv6_address_available unless @ipv6_address_available.nil?
-
-    available_address_families.include?(Socket::AF_INET6)
   end
 
   def detect_nat64_prefix!
