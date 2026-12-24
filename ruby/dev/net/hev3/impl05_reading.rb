@@ -669,8 +669,9 @@ class HTTPClient
 
     private
 
-    # NAT64PrefixDiscovery#extract_prefix! WIP
+    # NAT64PrefixDiscovery#extract_prefix!
     def extract_prefix!(records)
+      # IPv6アドレスを整数で取得
       addresses = records.map { |rr| AddrInt.new(IPAddr.new_ntoh(rr.address.address).to_i) }
       prefixed_v4s = {}
 
@@ -678,13 +679,15 @@ class HTTPClient
         NAT64_PREFIX_LENGTHS.each do |prefix_len|
           next if prefix_len < 96 && !addr_int.u_octet_zero?
 
-          v4 = addr_int.embedded_ipv4(prefix_len)
-          next unless WELL_KNOWN_IPV4_ADDRESSES.include?(v4)
+          v4 = addr_int.embedded_ipv4(prefix_len) # 埋め込まれたIPv4アドレスを取得
+          next unless WELL_KNOWN_IPV4_ADDRESSES.include?(v4) # 既知のIPv4アドレスと一致しない場合
 
+          # prefixed_v4s = { プレフィックス => [既知のIPv4アドレス] }
           label = addr_int.label(prefix_len)
           existing_v4s = prefixed_v4s[label] || []
           prefixed_v4s[label] = existing_v4s | [v4]
 
+          # 同じプレフィックスに対してWELL_KNOWN_IPV4_ADDRESSESが揃ったらプレフィックスを返す
           return label if WELL_KNOWN_IPV4_ADDRESSES.all? { |known| prefixed_v4s[label].include?(known) }
         end
       end
