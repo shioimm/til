@@ -1,6 +1,6 @@
 # 実装判断:
 #   - IPv6/IPv4接続性確認をUDPSocket#connectではなくSocket.getifaddrsで行うようにした
-#     - Google Public DNSへの経路がなくても実際の宛先に対しては経路がある場合があった
+#     - Google Public DNSへの経路がなくても実際の宛先への経路が存在する場合があった
 #     - Google Public DNSへの問い合わせに依存しているのは違和感があった
 #     - 経路の確認は実際の接続時にTCPSocket#connect_nonblockで行う
 
@@ -40,7 +40,7 @@ class HTTPClient
     @ipv6_address_available = ipv6_address_available
 
     @resolver = Resolv::DNS.new(nameserver_port: [NAMESERVER], raise_timeout_errors: true)
-    @nat64_discovery = NAT64PrefixDiscovery.new(resolver: @resolver)
+    @nat64_discovery = NAT64PrefixDiscovery.new(@resolver)
 
     @network_query_result_channel = NetworkQueryResultChannel.new
     @network_query_threads = []
@@ -603,7 +603,7 @@ class HTTPClient
 
     attr_reader :prefix
 
-    def initialize(resolver:)
+    def initialize(resolver)
       @resolver = resolver
       @prefix = nil
       @status = :not_started
@@ -671,60 +671,6 @@ class HTTPClient
   end
 
   class ConnectionPlanner
-    PRIORITY_ON_V6 = [Socket::AF_INET6, Socket::AF_INET]
-    PRIORITY_ON_V4 = [Socket::AF_INET, Socket::AF_INET6]
-    SUPPORTED_PROTOCOLS = ["h2", "http/1.1"].freeze
-    DEFAULT_ALPN = ["http/1.1"].freeze
-    # mandatory, alpn, no-default-alpn, port, ipv4hint, ipv6hint
-    SUPPORTED_SVC_PARAM_KEYS = [0, 1, 2, 3, 4, 6].freeze
-    MAX_ALIAS_REDIRECTS = 8 # RFC 9460
-
-    # HEv3 draft-05 Section 8.3: these IPv4 ranges do not require NAT64 synthesis.
-    NAT64_SYNTHESIS_EXCLUDED_IPV4_RANGES = [
-      IPAddr.new("0.0.0.0/8"),
-      IPAddr.new("127.0.0.0/8"),
-      IPAddr.new("169.254.0.0/16"),
-      IPAddr.new("255.255.255.255/32"),
-    ].freeze
-
-    def self.group_addresses(addresses, prefix)
-      addresses.each_with_object({}) { |address, h|
-        selection_address = desynthesize_with_nat64_prefix(address, prefix)
-        family = selection_address.is_a?(Resolv::IPv4) ? Socket::AF_INET : Socket::AF_INET6
-
-        h[family] ||= {}
-        h[family][address.to_s] = selection_address
-      }
-    end
-
-    def self.regroup_addresses(addresses_by_family, prefix)
-      addresses = addresses_by_family.values.flat_map(&:keys).map do |literal|
-        parsed = IPAddr.new(literal)
-        klass = parsed.ipv4? ? Resolv::IPv4 : Resolv::IPv6
-        klass.create(parsed.to_s)
-      end
-      group_addresses(addresses, prefix)
-    end
-
-    def self.desynthesize_with_nat64_prefix(address, nat64_prefix)
-      return address unless nat64_prefix
-
-      ipv6_address = IPAddr.new(address.to_s)
-      return address unless ipv6_address.ipv6?
-
-      prefix = IPAddr.new(nat64_prefix)
-      prefix_len = prefix.prefix
-      return address unless prefix.ipv6? && NAT64_PREFIX_LENGTHS.include?(prefix_len)
-      return address unless prefix.include?(ipv6_address)
-
-      addr_int = AddrInt.new(ipv6_address.to_i)
-      return address unless addr_int.u_octet_zero?
-
-      # RFC 6052 Section 2.2: ignore suffix bits when extracting IPv4.
-      ipv4_address = IPAddr.new(addr_int.embedded_ipv4(prefix_len), Socket::AF_INET)
-      Resolv::IPv4.create(ipv4_address.to_s)
-    end
-
     class ConnectionPlan
       attr_reader :rr, :port, :ctx
 
@@ -802,22 +748,80 @@ class HTTPClient
       end
     end
 
+    PRIORITY_ON_V6 = [Socket::AF_INET6, Socket::AF_INET]
+    PRIORITY_ON_V4 = [Socket::AF_INET, Socket::AF_INET6]
+    SUPPORTED_PROTOCOLS = ["h2", "http/1.1"].freeze
+    DEFAULT_ALPN = ["http/1.1"].freeze
+    # mandatory, alpn, no-default-alpn, port, ipv4hint, ipv6hint
+    SUPPORTED_SVC_PARAM_KEYS = [0, 1, 2, 3, 4, 6].freeze
+    MAX_ALIAS_REDIRECTS = 8 # RFC 9460
+
+    # HEv3 draft-05 Section 8.3: these IPv4 ranges do not require NAT64 synthesis.
+    NAT64_SYNTHESIS_EXCLUDED_IPV4_RANGES = [
+      IPAddr.new("0.0.0.0/8"),
+      IPAddr.new("127.0.0.0/8"),
+      IPAddr.new("169.254.0.0/16"),
+      IPAddr.new("255.255.255.255/32"),
+    ].freeze
+
+    def self.group_addresses(addresses, prefix)
+      addresses.each_with_object({}) { |address, h|
+        selection_address = desynthesize_with_nat64_prefix(address, prefix)
+        family = selection_address.is_a?(Resolv::IPv4) ? Socket::AF_INET : Socket::AF_INET6
+
+        h[family] ||= {}
+        h[family][address.to_s] = selection_address
+      }
+    end
+
+    def self.regroup_addresses(addresses_by_family, prefix)
+      addresses = addresses_by_family.values.flat_map(&:keys).map do |literal|
+        parsed = IPAddr.new(literal)
+        klass = parsed.ipv4? ? Resolv::IPv4 : Resolv::IPv6
+        klass.create(parsed.to_s)
+      end
+      group_addresses(addresses, prefix)
+    end
+
+    def self.desynthesize_with_nat64_prefix(address, nat64_prefix)
+      return address unless nat64_prefix
+
+      ipv6_address = IPAddr.new(address.to_s)
+      return address unless ipv6_address.ipv6?
+
+      prefix = IPAddr.new(nat64_prefix)
+      prefix_len = prefix.prefix
+      return address unless prefix.ipv6? && NAT64_PREFIX_LENGTHS.include?(prefix_len)
+      return address unless prefix.include?(ipv6_address)
+
+      addr_int = AddrInt.new(ipv6_address.to_i)
+      return address unless addr_int.u_octet_zero?
+
+      # RFC 6052 Section 2.2: ignore suffix bits when extracting IPv4.
+      ipv4_address = IPAddr.new(addr_int.embedded_ipv4(prefix_len), Socket::AF_INET)
+      Resolv::IPv4.create(ipv4_address.to_s)
+    end
+
     attr_reader :query_record_types
 
     def initialize(query_record_types, client, origin_port:, nat64_prefix: nil)
+      @client = client
+      @origin_port = origin_port
+
       @query_record_types = query_record_types
       @query_record_types << A_TYPE if nat64_prefix && !@query_record_types.include?(A_TYPE)
-      @origin_port = origin_port
-      @connection_plans = {}
-      @plan_order = {}
+      @queried_hostnames = [HOST]
       @resolved_addresses = {}
       @name_resolution_status = NameResolutionStatus.new
-      @client = client
+
+      @connection_plans = {}
+      @plan_order = {}
+
       @nat64_prefix = nat64_prefix
       @nat64_retries = []
+
       @alias_redirect_count = 0
       @alias_fallback_hostname = nil
-      @queried_hostnames = [HOST]
     end
 
     def apply_nat64_prefix!(prefix)
