@@ -726,7 +726,7 @@ class HTTPClient
       end
 
       def endpoint_available?(family, resolved)
-        !unselected_endpoint(family, resolved).nil?
+        !!unselected_endpoint(family, resolved)
       end
 
       def selected_endpoint?(address)

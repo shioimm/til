@@ -778,7 +778,7 @@ class HTTPClient
 
       # ConnectionPlan#endpoint_available?
       def endpoint_available?(family, resolved)
-        !unselected_endpoint(family, resolved).nil? # => ConnectionPlan#endpoint_available?
+        !!unselected_endpoint(family, resolved) # => ConnectionPlan#endpoint_available?
       end
 
       # ConnectionPlan#selected_endpoint?
