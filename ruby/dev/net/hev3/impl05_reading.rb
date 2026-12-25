@@ -787,8 +787,8 @@ class HTTPClient
       end
 
       def update_addresses_for_nat64!(prefix)
-        @ipv6_address_hints = ConnectionPlanner.regroup_addresses(@ipv6_address_hints, prefix)
-        @ipv4_address_hints = ConnectionPlanner.regroup_addresses(@ipv4_address_hints, prefix)
+        @ipv6_address_hints = ConnectionPlanner.rebuild_connection_target_addresses(@ipv6_address_hints, prefix)
+        @ipv4_address_hints = ConnectionPlanner.rebuild_connection_target_addresses(@ipv4_address_hints, prefix)
         @selected_endpoints.map! { ConnectionPlanner.desynthesize_with_nat64_prefix(it, prefix) }
         @ipv4_hints_pending = false
       end
@@ -839,17 +839,17 @@ class HTTPClient
       IPAddr.new("255.255.255.255/32"),
     ].freeze
 
-    def self.group_addresses(addresses, prefix)
+    def self.build_connection_target_addresses(addresses, prefix)
       addresses.to_h { |address| [address.to_s, desynthesize_with_nat64_prefix(address, prefix)] }
     end
 
-    def self.regroup_addresses(addresses, prefix)
+    def self.rebuild_connection_target_addresses(addresses, prefix)
       original_addresses = addresses.keys.map do |literal|
         parsed = IPAddr.new(literal)
         klass = parsed.ipv4? ? Resolv::IPv4 : Resolv::IPv6
         klass.create(parsed.to_s)
       end
-      group_addresses(original_addresses, prefix)
+      build_connection_target_addresses(original_addresses, prefix)
     end
 
     def self.desynthesize_with_nat64_prefix(address, nat64_prefix)
@@ -907,7 +907,7 @@ class HTTPClient
 
       @nat64_prefix = prefix
 
-      regroup_resolved_addresses!
+      update_resolved_addresses_for_nat64!
       discard_attempted_nat64_retries!
       update_plans_for_nat64!
       resolve_ipv4_addresses! unless @query_record_types.include?(A_TYPE)
@@ -988,9 +988,9 @@ class HTTPClient
 
     private
 
-    def regroup_resolved_addresses!
+    def update_resolved_addresses_for_nat64!
       @resolved_addresses.each_value do |resolved|
-        resolved.transform_values! { ConnectionPlanner.regroup_addresses(it, @nat64_prefix) }
+        resolved.transform_values! { ConnectionPlanner.rebuild_connection_target_addresses(it, @nat64_prefix) }
       end
     end
 
@@ -1081,7 +1081,7 @@ class HTTPClient
 
     def update(hostname, type, addresses)
       @resolved_addresses[hostname] ||= {}
-      @resolved_addresses[hostname][type] = ConnectionPlanner.group_addresses(addresses, @nat64_prefix)
+      @resolved_addresses[hostname][type] = ConnectionPlanner.build_connection_target_addresses(addresses, @nat64_prefix)
     end
 
     def handle_empty_https_rr!(result)
@@ -1193,15 +1193,15 @@ class HTTPClient
         return if extract_alpn_protocols_from_rr(https_rr).empty?
       end
 
-      ipv6_hint_addresses = ipv6_addresses_usable? && https_rr&.params&.[](6)&.addresses
-      ipv4_hint_addresses = https_rr&.params&.[](4)&.addresses
+      ipv6_hint_addresses = ipv6_addresses_usable? && https_rr&.params&.[](6)&.addresses || []
+      ipv4_hint_addresses = https_rr&.params&.[](4)&.addresses || []
 
       ConnectionPlan.new(
         rr: https_rr,
         port: https_rr&.params&.[](3)&.port || @origin_port,
         ctx: build_ssl_context,
-        ipv6_address_hints: ConnectionPlanner.group_addresses(ipv6_hint_addresses || [], @nat64_prefix),
-        ipv4_address_hints: ConnectionPlanner.group_addresses(ipv4_hint_addresses || [], @nat64_prefix),
+        ipv6_address_hints: ConnectionPlanner.build_connection_target_addresses(ipv6_hint_addresses, @nat64_prefix),
+        ipv4_address_hints: ConnectionPlanner.build_connection_target_addresses(ipv4_hint_addresses, @nat64_prefix),
         ipv4_hints_pending: !ipv4_addresses_usable?,
       )
     end
