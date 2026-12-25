@@ -743,11 +743,13 @@ class HTTPClient
       private
 
       def unselected_endpoint(family, resolved)
+        address_class = family == Socket::AF_INET6 ? Resolv::IPv6 : Resolv::IPv4
+
         [AAAA_TYPE, A_TYPE].each do |record_type|
           hints = (record_type == AAAA_TYPE) ? ipv6_address_hints : ipv4_address_hints
-          addresses = resolved.fetch(record_type, hints).fetch(family, {})
+          addresses = resolved.fetch(record_type, hints)
 
-          address = addresses.each_value.find { !selected_endpoint?(it) }
+          address = addresses.each_value.find { it.is_a?(address_class) && !selected_endpoint?(it) }
           return address if address
         end
 
@@ -772,22 +774,16 @@ class HTTPClient
     ].freeze
 
     def self.group_addresses(addresses, prefix)
-      addresses.each_with_object({}) { |address, h|
-        selection_address = desynthesize_with_nat64_prefix(address, prefix)
-        family = selection_address.is_a?(Resolv::IPv4) ? Socket::AF_INET : Socket::AF_INET6
-
-        h[family] ||= {}
-        h[family][address.to_s] = selection_address
-      }
+      addresses.to_h { |address| [address.to_s, desynthesize_with_nat64_prefix(address, prefix)] }
     end
 
-    def self.regroup_addresses(addresses_by_family, prefix)
-      addresses = addresses_by_family.values.flat_map(&:keys).map do |literal|
+    def self.regroup_addresses(addresses, prefix)
+      original_addresses = addresses.keys.map do |literal|
         parsed = IPAddr.new(literal)
         klass = parsed.ipv4? ? Resolv::IPv4 : Resolv::IPv6
         klass.create(parsed.to_s)
       end
-      group_addresses(addresses, prefix)
+      group_addresses(original_addresses, prefix)
     end
 
     def self.desynthesize_with_nat64_prefix(address, nat64_prefix)

@@ -778,7 +778,7 @@ class HTTPClient
 
       # ConnectionPlan#endpoint_available?
       def endpoint_available?(family, resolved)
-        !!unselected_endpoint(family, resolved) # => ConnectionPlan#endpoint_available?
+        !!unselected_endpoint(family, resolved) # => ConnectionPlan#unselected_endpoint
       end
 
       # ConnectionPlan#selected_endpoint?
@@ -795,23 +795,27 @@ class HTTPClient
 
       private
 
-      # ConnectionPlan#unselected_endpoint?
-      # 未選択の接続候補が存在するか確認する
-      #   - resolved = {
-      #       AAAA_TYPE => { Socket::AF_INET6 => { ホスト名 => #<Resolv::IPv6>, ... } },
-      #       A_TYPE    => { Socket::AF_INET  => { ホスト名 => #<Resolv::IPv4>, ... } },
-      #     }
+      # ConnectionPlan#unselected_endpoint
+      # 指定されたファミリの未選択アドレスを1つ返す
+      #   resolved = {
+      #     AAAA_TYPE => { アドレスリテラル => #<Resolv::IPv6>, アドレスリテラル (合成済み) => #<Resolv::IPv4> },
+      #     A_TYPE    => { アドレスリテラル => #<Resolv::IPv4> }
+      #   }
       def unselected_endpoint(family, resolved)
+        version = family == Socket::AF_INET6 ? Resolv::IPv6 : Resolv::IPv4
+
         [AAAA_TYPE, A_TYPE].each do |record_type|
           # そのレコード種別の名前解決結果がまだ存在しなければHTTPSレコードのアドレスヒントを使用する
           hints = (record_type == AAAA_TYPE) ? ipv6_address_hints : ipv4_address_hints
           # => ConnectionPlan#ipv6_address_hints
           # => ConnectionPlan#ipv4_address_hints
 
-          # 指定されたアドレスファミリのアドレス一覧を取得する
-          addresses = resolved.fetch(record_type, hints).fetch(family, {})
-          # 過去に選択していないアドレスを探す
-          address = addresses.each_value.find { !selected_endpoint?(it) } # => ConnectionPlan#selected_endpoint?
+          addresses = resolved.fetch(record_type, hints)
+
+          # 逆合成されたAAAAレコードもIPv4候補になるため、選択用アドレスのクラスで判定する
+          address = addresses.each_value.find {
+            it.is_a?(version) && !selected_endpoint?(it) # => ConnectionPlan#selected_endpoint?
+          }
           return address if address
         end
 
@@ -836,22 +840,16 @@ class HTTPClient
     ].freeze
 
     def self.group_addresses(addresses, prefix)
-      addresses.each_with_object({}) { |address, h|
-        selection_address = desynthesize_with_nat64_prefix(address, prefix)
-        family = selection_address.is_a?(Resolv::IPv4) ? Socket::AF_INET : Socket::AF_INET6
-
-        h[family] ||= {}
-        h[family][address.to_s] = selection_address
-      }
+      addresses.to_h { |address| [address.to_s, desynthesize_with_nat64_prefix(address, prefix)] }
     end
 
-    def self.regroup_addresses(addresses_by_family, prefix)
-      addresses = addresses_by_family.values.flat_map(&:keys).map do |literal|
+    def self.regroup_addresses(addresses, prefix)
+      original_addresses = addresses.keys.map do |literal|
         parsed = IPAddr.new(literal)
         klass = parsed.ipv4? ? Resolv::IPv4 : Resolv::IPv6
         klass.create(parsed.to_s)
       end
-      group_addresses(addresses, prefix)
+      group_addresses(original_addresses, prefix)
     end
 
     def self.desynthesize_with_nat64_prefix(address, nat64_prefix)
@@ -983,7 +981,7 @@ class HTTPClient
 
         # IPv6とIPv4それぞれに未選択の接続候補が存在するか確認する
         [Socket::AF_INET6, Socket::AF_INET].any? { |family|
-          plan.endpoint_available?(family, resolved) # => ConnectionPlanner#endpoint_available?
+          plan.endpoint_available?(family, resolved) # => ConnectionPlan#endpoint_available?
         }
       }
     end
