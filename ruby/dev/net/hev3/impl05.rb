@@ -734,8 +734,8 @@ class HTTPClient
       end
 
       def update_addresses_for_nat64!(prefix)
-        @ipv6_address_hints = ConnectionPlanner.rebuild_connection_target_addresses(@ipv6_address_hints, prefix)
-        @ipv4_address_hints = ConnectionPlanner.rebuild_connection_target_addresses(@ipv4_address_hints, prefix)
+        @ipv6_address_hints = ConnectionPlanner.build_connection_target_addresses(@ipv6_address_hints, prefix)
+        @ipv4_address_hints = ConnectionPlanner.build_connection_target_addresses(@ipv4_address_hints, prefix)
         @selected_endpoints.map! { ConnectionPlanner.desynthesize_with_nat64_prefix(it, prefix) }
         @ipv4_hints_pending = false
       end
@@ -775,10 +775,6 @@ class HTTPClient
 
     def self.build_connection_target_addresses(addresses, prefix)
       addresses.to_h { |address| [address, desynthesize_with_nat64_prefix(address, prefix)] }
-    end
-
-    def self.rebuild_connection_target_addresses(addresses, prefix)
-      build_connection_target_addresses(addresses.keys, prefix)
     end
 
     def self.desynthesize_with_nat64_prefix(address, nat64_prefix)
@@ -900,7 +896,7 @@ class HTTPClient
 
     def update_resolved_addresses_for_nat64!
       @resolved_addresses.each_value do |resolved|
-        resolved.transform_values! { ConnectionPlanner.rebuild_connection_target_addresses(it, @nat64_prefix) }
+        resolved.transform_values! { ConnectionPlanner.build_connection_target_addresses(it, @nat64_prefix) }
       end
     end
 
