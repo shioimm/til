@@ -53,6 +53,7 @@ class HTTPClient
 
     # 名前解決の結果をもとに、接続候補を構築・管理し、次に接続を試みる宛先を決定する
     @connection_planner = ConnectionPlanner.new(record_types, self, origin_port: @port)
+    # => HTTPClient#record_types
     # => ConnectionPlanner#initialize
 
     @tcp_connecting_sockets = {}  # { TCPSocket => [SSLContext, Addrinfo] }
@@ -69,12 +70,15 @@ class HTTPClient
   def run
     now = current_clock_time # Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
+    # PREF64の検出を開始
     resolve_nat64_prefix_asynchronously! if ipv6_address_available?
     # => HTTPClient#ipv6_address_available?
-    # => HTTPClient#resolve_nat64_prefix_asynchronously! WIP
+    # => HTTPClient#resolve_nat64_prefix_asynchronously!
 
-    @connection_planner.query_record_types.each do |type|
+    # A/AAAA/HTTPS DNS問い合わせを開始
+    @connection_planner.query_record_types.each do |type| # => ConnectionPlanner#query_record_types
       resolve_hostname_asynchronously!(type)
+      # => HTTPClient#resolve_hostname_asynchronously!
     end
 
     count = 0 if DEBUG
@@ -133,7 +137,7 @@ class HTTPClient
       puts "[DEBUG] #{count}: connection_attempt_delay_expires_at #{@connection_attempt_delay_expires_at || 'nil'}" if DEBUG
 
       ends_at =
-        if @connection_planner.connection_target_available?
+        if @connection_planner.connection_target_available? # => ConnectionPlanner#connection_target_available?
           @resolution_delay_expires_at || @connection_attempt_delay_expires_at
         else
           Float::INFINITY
@@ -145,6 +149,7 @@ class HTTPClient
       puts "[DEBUG] #{count}: IO.select(#{@network_query_result_channel.notifier}, #{@tcp_connecting_sockets}, nil, 0)" if DEBUG
       puts "[DEBUG] #{count}: connection_attempt_delay_expires_at #{@connection_attempt_delay_expires_at || 'nil'}" if DEBUG
 
+      # WIP
       waiting_rfds = (@network_query_result_channel.notifier || []) +
         @tls_handshaking_sockets.select { |_, direction| direction == :read }.keys
       waiting_wfds = @tcp_connecting_sockets.keys +
@@ -283,10 +288,11 @@ class HTTPClient
     close_socket(@tcp_connected_socket)
   end
 
+  # HTTPClient#resolve_hostname_asynchronously!
   def resolve_hostname_asynchronously!(type, hostname = HOST)
-    query_asynchronously!(type, hostname) do
+    query_asynchronously!(type, hostname) do # => HTTPClient#query_asynchronously!
       if hostname == HOST && [AAAA_TYPE, A_TYPE].include?(type)
-        initial_getresources(type) # => HTTPClient#initial_getresources
+        initial_getresources(type) # => HTTPClient#initial_getresources getaddrinfoを利用して名前解決
       else
         @resolver.getresources(hostname, type)
       end
@@ -323,7 +329,10 @@ class HTTPClient
     thread = Thread.new do
       records = yield
       # e.g.
-      #   - HTTPClient#resolve_nat64_prefix_asynchronously! => [HTTPClient#detect_nat64_prefix!]
+      #   - HTTPClient#resolve_nat64_prefix_asynchronously!
+      #     => [HTTPClient#detect_nat64_prefix!]
+      #   - HTTPClient#resolve_hostname_asynchronously!
+      #     => HTTPClient#initial_getresources (A/AAAA) か Resolv::DNS#getresources (HTTPS)
 
       @network_query_result_channel.add(type, hostname, records:) # => NetworkQueryResultChannel#add
     rescue => e
@@ -440,6 +449,7 @@ class HTTPClient
     }.uniq
   end
 
+  # HTTPClient#record_types
   def record_types
     if ipv6_address_available? && ipv4_address_available?
       [HTTPS_TYPE, AAAA_TYPE, A_TYPE]
@@ -450,6 +460,8 @@ class HTTPClient
     else
       raise "no available IP addresses"
     end
+    # => HTTPClient#ipv6_address_available?
+    # => HTTPClient#ipv4_address_available?
   end
 
   # HTTPClient#ipv4_address_available?
@@ -728,10 +740,12 @@ class HTTPClient
         @selected_endpoints = []
       end
 
+      # ConnectionPlan#ipv6_address_hints
       def ipv6_address_hints
         @ipv6_address_hints
       end
 
+      # ConnectionPlan#ipv4_address_hints
       def ipv4_address_hints
         @ipv4_hints_pending ? {} : @ipv4_address_hints
       end
@@ -762,29 +776,47 @@ class HTTPClient
         end
       end
 
+      # ConnectionPlan#endpoint_available?
       def endpoint_available?(family, resolved)
-        !unselected_endpoint(family, resolved).nil?
+        !!unselected_endpoint(family, resolved) # => ConnectionPlan#unselected_endpoint
       end
 
+      # ConnectionPlan#selected_endpoint?
       def selected_endpoint?(address)
         @selected_endpoints.include?(address)
       end
 
       def update_addresses_for_nat64!(prefix)
-        @ipv6_address_hints = ConnectionPlanner.regroup_addresses(@ipv6_address_hints, prefix)
-        @ipv4_address_hints = ConnectionPlanner.regroup_addresses(@ipv4_address_hints, prefix)
+        @ipv6_address_hints = ConnectionPlanner.build_connection_target_addresses(@ipv6_address_hints, prefix)
+        @ipv4_address_hints = ConnectionPlanner.build_connection_target_addresses(@ipv4_address_hints, prefix)
         @selected_endpoints.map! { ConnectionPlanner.desynthesize_with_nat64_prefix(it, prefix) }
         @ipv4_hints_pending = false
       end
 
       private
 
+      # ConnectionPlan#unselected_endpoint
+      # 指定されたファミリの未選択アドレスを1つ返す
+      #   - resolved = レコード種別ごとに { 名前解決で取得したアドレス => 接続候補となるアドレス } を持つ
+      #     {
+      #       AAAA_TYPE => { #<Resolv::IPv6> => #<Resolv::IPv6>, #<Resolv::IPv6> => #<Resolv::IPv4> (逆合成) },
+      #       A_TYPE    => { #<Resolv::IPv4> => #<Resolv::IPv4>. #<Resolv::IPv4> => #<Resolv::IPv6> }
+      #     }
       def unselected_endpoint(family, resolved)
-        [AAAA_TYPE, A_TYPE].each do |record_type|
-          hints = (record_type == AAAA_TYPE) ? ipv6_address_hints : ipv4_address_hints
-          addresses = resolved.fetch(record_type, hints).fetch(family, {})
+        version = family == Socket::AF_INET6 ? Resolv::IPv6 : Resolv::IPv4
 
-          address = addresses.each_value.find { !selected_endpoint?(it) }
+        [AAAA_TYPE, A_TYPE].each do |record_type|
+          # そのレコード種別の名前解決結果がまだ存在しなければHTTPSレコードのアドレスヒントを使用する
+          hints = (record_type == AAAA_TYPE) ? ipv6_address_hints : ipv4_address_hints
+          # => ConnectionPlan#ipv6_address_hints
+          # => ConnectionPlan#ipv4_address_hints
+
+          addresses = resolved.fetch(record_type, hints)
+
+          # 逆合成されたAAAAレコードもIPv4候補になるため、選択用アドレスのクラスで判定する
+          address = addresses.each_value.find {
+            it.is_a?(version) && !selected_endpoint?(it) # => ConnectionPlan#selected_endpoint?
+          }
           return address if address
         end
 
@@ -808,23 +840,8 @@ class HTTPClient
       IPAddr.new("255.255.255.255/32"),
     ].freeze
 
-    def self.group_addresses(addresses, prefix)
-      addresses.each_with_object({}) { |address, h|
-        selection_address = desynthesize_with_nat64_prefix(address, prefix)
-        family = selection_address.is_a?(Resolv::IPv4) ? Socket::AF_INET : Socket::AF_INET6
-
-        h[family] ||= {}
-        h[family][address.to_s] = selection_address
-      }
-    end
-
-    def self.regroup_addresses(addresses_by_family, prefix)
-      addresses = addresses_by_family.values.flat_map(&:keys).map do |literal|
-        parsed = IPAddr.new(literal)
-        klass = parsed.ipv4? ? Resolv::IPv4 : Resolv::IPv6
-        klass.create(parsed.to_s)
-      end
-      group_addresses(addresses, prefix)
+    def self.build_connection_target_addresses(addresses, prefix)
+      addresses.to_h { |address| [address, desynthesize_with_nat64_prefix(address, prefix)] }
     end
 
     def self.desynthesize_with_nat64_prefix(address, nat64_prefix)
@@ -849,26 +866,28 @@ class HTTPClient
     attr_reader :query_record_types
 
     # ConnectionPlanner#initialize
-    def initialize(query_record_types, client, origin_port:, nat64_prefix: nil)
+    def initialize(query_record_types, client, origin_port:)
       # HTTPClientから受け取る情報
       @client = client # HTTPClientインスタンス
       @origin_port = origin_port
 
       # 名前解決の管理
       @query_record_types = query_record_types # 名前解決の問い合わせ対象となるDNSレコード種別
-      @query_record_types << A_TYPE if nat64_prefix && !@query_record_types.include?(A_TYPE)
       @queried_hostnames = [HOST]
       @resolved_addresses = {}
       @name_resolution_status = NameResolutionStatus.new # レコード種別ごとの名前解決進捗管理
       # => NameResolutionStatus#initialize
 
       # 接続候補の管理
-      @connection_plans = {} # { [#{ホスト名}, #{優先度}, #{Resolv::DNS::Resource::IN::HTTPS}] => ConnectionPlan }
-      @plan_order = {} # { [#{ホスト名}, #{優先度}, #{Resolv::DNS::Resource::IN::HTTPS}] => 乱数 (ソート時に使う) }
+      @connection_plans = {}
+      # { [#{ホスト名}, #{優先度}, #{Resolv::DNS::Resource::IN::HTTPS}] => #<ConnectionPlan> }
+      @plan_order = {}
+      # { [#{ホスト名}, #{優先度}, #{Resolv::DNS::Resource::IN::HTTPS}] => 乱数 (ソート時に使う) }
 
       # NAT64の管理
-      @nat64_prefix = nat64_prefix # 検出されたPREF64
+      @nat64_prefix = nil # 検出されたPREF64
       @nat64_retries = [] # IPv4の接続試行時にENETUNREACHが発生した場合にNAT64経由で再試行する接続先
+      # [[#<SSLContext>, #<Resolv::IPv4>, ホスト名, ポート番号], ...]
 
       # AliasModeの管理
       @alias_redirect_count = 0
@@ -880,7 +899,7 @@ class HTTPClient
 
       @nat64_prefix = prefix
 
-      regroup_resolved_addresses!
+      update_resolved_addresses_for_nat64!
       discard_attempted_nat64_retries!
       update_plans_for_nat64!
       resolve_ipv4_addresses! unless @query_record_types.include?(A_TYPE)
@@ -920,7 +939,8 @@ class HTTPClient
       end
 
       ordered_plans.each do |(hostname, _priority, _https_rr), plan|
-        resolved = fetch_addresses(hostname)
+        resolved = fetch_addresses(hostname) # => ConnectionPlanner#fetch_addresses
+
         precedences(plan.last_family).each do |family|
           address = plan.next_endpoint(family, resolved)
 
@@ -941,20 +961,28 @@ class HTTPClient
       ipv6_addresses_usable? ? AAAA_TYPE : A_TYPE
     end
 
+    # ConnectionPlanner#connection_target_available?
     def connection_target_available?
+      # 検出済みのPREF64があり、かつPREF64を使って再試行するべき接続候補が存在する?
       return true if @nat64_prefix && @nat64_retries.any?
 
-      @connection_plans.any? { |key, plan|
-        resolved = fetch_addresses(key.first)
-        [Socket::AF_INET6, Socket::AF_INET].any? { |family| plan.endpoint_available?(family, resolved) }
+      # 未選択の接続候補をもつConnectionPlanがある?
+      @connection_plans.any? { |(hostname, _priority, _https_rr), plan|
+        # ホスト名に対応する名前解決結果を取得
+        resolved = fetch_addresses(hostname) # => ConnectionPlanner#fetch_addresses
+
+        # IPv6とIPv4それぞれに未選択の接続候補が存在するか確認する
+        [Socket::AF_INET6, Socket::AF_INET].any? { |family|
+          plan.endpoint_available?(family, resolved) # => ConnectionPlan#endpoint_available?
+        }
       }
     end
 
     private
 
-    def regroup_resolved_addresses!
+    def update_resolved_addresses_for_nat64!
       @resolved_addresses.each_value do |resolved|
-        resolved.transform_values! { ConnectionPlanner.regroup_addresses(it, @nat64_prefix) }
+        resolved.transform_values! { ConnectionPlanner.build_connection_target_addresses(it, @nat64_prefix) }
       end
     end
 
@@ -1038,13 +1066,14 @@ class HTTPClient
       @name_resolution_status.mark_resolved(result.type)
     end
 
+    # ConnectionPlanner#fetch_addresses
     def fetch_addresses(hostname)
       @resolved_addresses.fetch(hostname, {})
     end
 
     def update(hostname, type, addresses)
       @resolved_addresses[hostname] ||= {}
-      @resolved_addresses[hostname][type] = ConnectionPlanner.group_addresses(addresses, @nat64_prefix)
+      @resolved_addresses[hostname][type] = ConnectionPlanner.build_connection_target_addresses(addresses, @nat64_prefix)
     end
 
     def handle_empty_https_rr!(result)
@@ -1156,15 +1185,15 @@ class HTTPClient
         return if extract_alpn_protocols_from_rr(https_rr).empty?
       end
 
-      ipv6_hint_addresses = ipv6_addresses_usable? && https_rr&.params&.[](6)&.addresses
-      ipv4_hint_addresses = https_rr&.params&.[](4)&.addresses
+      ipv6_hint_addresses = ipv6_addresses_usable? && https_rr&.params&.[](6)&.addresses || []
+      ipv4_hint_addresses = https_rr&.params&.[](4)&.addresses || []
 
       ConnectionPlan.new(
         rr: https_rr,
         port: https_rr&.params&.[](3)&.port || @origin_port,
         ctx: build_ssl_context,
-        ipv6_address_hints: ConnectionPlanner.group_addresses(ipv6_hint_addresses || [], @nat64_prefix),
-        ipv4_address_hints: ConnectionPlanner.group_addresses(ipv4_hint_addresses || [], @nat64_prefix),
+        ipv6_address_hints: ConnectionPlanner.build_connection_target_addresses(ipv6_hint_addresses, @nat64_prefix),
+        ipv4_address_hints: ConnectionPlanner.build_connection_target_addresses(ipv4_hint_addresses, @nat64_prefix),
         ipv4_hints_pending: !ipv4_addresses_usable?,
       )
     end

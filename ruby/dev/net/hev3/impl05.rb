@@ -726,7 +726,7 @@ class HTTPClient
       end
 
       def endpoint_available?(family, resolved)
-        !unselected_endpoint(family, resolved).nil?
+        !!unselected_endpoint(family, resolved)
       end
 
       def selected_endpoint?(address)
@@ -734,8 +734,8 @@ class HTTPClient
       end
 
       def update_addresses_for_nat64!(prefix)
-        @ipv6_address_hints = ConnectionPlanner.regroup_addresses(@ipv6_address_hints, prefix)
-        @ipv4_address_hints = ConnectionPlanner.regroup_addresses(@ipv4_address_hints, prefix)
+        @ipv6_address_hints = ConnectionPlanner.build_connection_target_addresses(@ipv6_address_hints, prefix)
+        @ipv4_address_hints = ConnectionPlanner.build_connection_target_addresses(@ipv4_address_hints, prefix)
         @selected_endpoints.map! { ConnectionPlanner.desynthesize_with_nat64_prefix(it, prefix) }
         @ipv4_hints_pending = false
       end
@@ -743,11 +743,13 @@ class HTTPClient
       private
 
       def unselected_endpoint(family, resolved)
+        address_class = family == Socket::AF_INET6 ? Resolv::IPv6 : Resolv::IPv4
+
         [AAAA_TYPE, A_TYPE].each do |record_type|
           hints = (record_type == AAAA_TYPE) ? ipv6_address_hints : ipv4_address_hints
-          addresses = resolved.fetch(record_type, hints).fetch(family, {})
+          addresses = resolved.fetch(record_type, hints)
 
-          address = addresses.each_value.find { !selected_endpoint?(it) }
+          address = addresses.each_value.find { it.is_a?(address_class) && !selected_endpoint?(it) }
           return address if address
         end
 
@@ -771,23 +773,8 @@ class HTTPClient
       IPAddr.new("255.255.255.255/32"),
     ].freeze
 
-    def self.group_addresses(addresses, prefix)
-      addresses.each_with_object({}) { |address, h|
-        selection_address = desynthesize_with_nat64_prefix(address, prefix)
-        family = selection_address.is_a?(Resolv::IPv4) ? Socket::AF_INET : Socket::AF_INET6
-
-        h[family] ||= {}
-        h[family][address.to_s] = selection_address
-      }
-    end
-
-    def self.regroup_addresses(addresses_by_family, prefix)
-      addresses = addresses_by_family.values.flat_map(&:keys).map do |literal|
-        parsed = IPAddr.new(literal)
-        klass = parsed.ipv4? ? Resolv::IPv4 : Resolv::IPv6
-        klass.create(parsed.to_s)
-      end
-      group_addresses(addresses, prefix)
+    def self.build_connection_target_addresses(addresses, prefix)
+      addresses.to_h { |address| [address, desynthesize_with_nat64_prefix(address, prefix)] }
     end
 
     def self.desynthesize_with_nat64_prefix(address, nat64_prefix)
@@ -811,12 +798,11 @@ class HTTPClient
 
     attr_reader :query_record_types
 
-    def initialize(query_record_types, client, origin_port:, nat64_prefix: nil)
+    def initialize(query_record_types, client, origin_port:)
       @client = client
       @origin_port = origin_port
 
       @query_record_types = query_record_types
-      @query_record_types << A_TYPE if nat64_prefix && !@query_record_types.include?(A_TYPE)
       @queried_hostnames = [HOST]
       @resolved_addresses = {}
       @name_resolution_status = NameResolutionStatus.new
@@ -824,7 +810,7 @@ class HTTPClient
       @connection_plans = {}
       @plan_order = {}
 
-      @nat64_prefix = nat64_prefix
+      @nat64_prefix = nil
       @nat64_retries = []
 
       @alias_redirect_count = 0
@@ -836,7 +822,7 @@ class HTTPClient
 
       @nat64_prefix = prefix
 
-      regroup_resolved_addresses!
+      update_resolved_addresses_for_nat64!
       discard_attempted_nat64_retries!
       update_plans_for_nat64!
       resolve_ipv4_addresses! unless @query_record_types.include?(A_TYPE)
@@ -900,17 +886,17 @@ class HTTPClient
     def connection_target_available?
       return true if @nat64_prefix && @nat64_retries.any?
 
-      @connection_plans.any? { |key, plan|
-        resolved = fetch_addresses(key.first)
+      @connection_plans.any? { |(hostname, _priority, _https_rr), plan|
+        resolved = fetch_addresses(hostname)
         [Socket::AF_INET6, Socket::AF_INET].any? { |family| plan.endpoint_available?(family, resolved) }
       }
     end
 
     private
 
-    def regroup_resolved_addresses!
+    def update_resolved_addresses_for_nat64!
       @resolved_addresses.each_value do |resolved|
-        resolved.transform_values! { ConnectionPlanner.regroup_addresses(it, @nat64_prefix) }
+        resolved.transform_values! { ConnectionPlanner.build_connection_target_addresses(it, @nat64_prefix) }
       end
     end
 
@@ -1000,7 +986,7 @@ class HTTPClient
 
     def update(hostname, type, addresses)
       @resolved_addresses[hostname] ||= {}
-      @resolved_addresses[hostname][type] = ConnectionPlanner.group_addresses(addresses, @nat64_prefix)
+      @resolved_addresses[hostname][type] = ConnectionPlanner.build_connection_target_addresses(addresses, @nat64_prefix)
     end
 
     def handle_empty_https_rr!(result)
@@ -1119,8 +1105,8 @@ class HTTPClient
         rr: https_rr,
         port: https_rr&.params&.[](3)&.port || @origin_port,
         ctx: build_ssl_context,
-        ipv6_address_hints: ConnectionPlanner.group_addresses(ipv6_hint_addresses || [], @nat64_prefix),
-        ipv4_address_hints: ConnectionPlanner.group_addresses(ipv4_hint_addresses || [], @nat64_prefix),
+        ipv6_address_hints: ConnectionPlanner.build_connection_target_addresses(ipv6_hint_addresses || [], @nat64_prefix),
+        ipv4_address_hints: ConnectionPlanner.build_connection_target_addresses(ipv4_hint_addresses || [], @nat64_prefix),
         ipv4_hints_pending: !ipv4_addresses_usable?,
       )
     end
