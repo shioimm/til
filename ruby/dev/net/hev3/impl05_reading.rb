@@ -53,6 +53,7 @@ class HTTPClient
 
     # 名前解決の結果をもとに、接続候補を構築・管理し、次に接続を試みる宛先を決定する
     @connection_planner = ConnectionPlanner.new(record_types, self, origin_port: @port)
+    # => HTTPClient#record_types
     # => ConnectionPlanner#initialize
 
     @tcp_connecting_sockets = {}  # { TCPSocket => [SSLContext, Addrinfo] }
@@ -69,12 +70,15 @@ class HTTPClient
   def run
     now = current_clock_time # Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
+    # PREF64の検出を開始
     resolve_nat64_prefix_asynchronously! if ipv6_address_available?
     # => HTTPClient#ipv6_address_available?
-    # => HTTPClient#resolve_nat64_prefix_asynchronously! WIP
+    # => HTTPClient#resolve_nat64_prefix_asynchronously!
 
-    @connection_planner.query_record_types.each do |type|
+    # A/AAAA/HTTPS DNS問い合わせを開始
+    @connection_planner.query_record_types.each do |type| # => ConnectionPlanner#query_record_types
       resolve_hostname_asynchronously!(type)
+      # => HTTPClient#resolve_hostname_asynchronously!
     end
 
     count = 0 if DEBUG
@@ -132,6 +136,7 @@ class HTTPClient
       puts "[DEBUG] #{count}: resolution_delay_expires_at #{@resolution_delay_expires_at || 'nil'}" if DEBUG
       puts "[DEBUG] #{count}: connection_attempt_delay_expires_at #{@connection_attempt_delay_expires_at || 'nil'}" if DEBUG
 
+      # WIP
       ends_at =
         if @connection_planner.connection_target_available?
           @resolution_delay_expires_at || @connection_attempt_delay_expires_at
@@ -283,10 +288,11 @@ class HTTPClient
     close_socket(@tcp_connected_socket)
   end
 
+  # HTTPClient#resolve_hostname_asynchronously!
   def resolve_hostname_asynchronously!(type, hostname = HOST)
-    query_asynchronously!(type, hostname) do
+    query_asynchronously!(type, hostname) do # => HTTPClient#query_asynchronously!
       if hostname == HOST && [AAAA_TYPE, A_TYPE].include?(type)
-        initial_getresources(type) # => HTTPClient#initial_getresources
+        initial_getresources(type) # => HTTPClient#initial_getresources getaddrinfoを利用して名前解決
       else
         @resolver.getresources(hostname, type)
       end
@@ -323,7 +329,10 @@ class HTTPClient
     thread = Thread.new do
       records = yield
       # e.g.
-      #   - HTTPClient#resolve_nat64_prefix_asynchronously! => [HTTPClient#detect_nat64_prefix!]
+      #   - HTTPClient#resolve_nat64_prefix_asynchronously!
+      #     => [HTTPClient#detect_nat64_prefix!]
+      #   - HTTPClient#resolve_hostname_asynchronously!
+      #     => HTTPClient#initial_getresources (A/AAAA) か Resolv::DNS#getresources (HTTPS)
 
       @network_query_result_channel.add(type, hostname, records:) # => NetworkQueryResultChannel#add
     rescue => e
@@ -440,6 +449,7 @@ class HTTPClient
     }.uniq
   end
 
+  # HTTPClient#record_types
   def record_types
     if ipv6_address_available? && ipv4_address_available?
       [HTTPS_TYPE, AAAA_TYPE, A_TYPE]
@@ -450,6 +460,8 @@ class HTTPClient
     else
       raise "no available IP addresses"
     end
+    # => HTTPClient#ipv6_address_available?
+    # => HTTPClient#ipv4_address_available?
   end
 
   # HTTPClient#ipv4_address_available?
