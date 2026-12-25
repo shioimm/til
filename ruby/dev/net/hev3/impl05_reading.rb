@@ -977,9 +977,9 @@ class HTTPClient
       return true if @nat64_prefix && @nat64_retries.any?
 
       # 未選択の接続候補をもつConnectionPlanがある?
-      @connection_plans.any? { |key, plan|
+      @connection_plans.any? { |(hostname, _priority, _https_rr), plan|
         # ホスト名に対応する名前解決結果を取得
-        resolved = fetch_addresses(key.first) # => ConnectionPlanner#fetch_addresses
+        resolved = fetch_addresses(hostname) # => ConnectionPlanner#fetch_addresses
 
         # IPv6とIPv4それぞれに未選択の接続候補が存在するか確認する
         [Socket::AF_INET6, Socket::AF_INET].any? { |family|

@@ -899,8 +899,8 @@ class HTTPClient
     def connection_target_available?
       return true if @nat64_prefix && @nat64_retries.any?
 
-      @connection_plans.any? { |key, plan|
-        resolved = fetch_addresses(key.first)
+      @connection_plans.any? { |(hostname, _priority, _https_rr), plan|
+        resolved = fetch_addresses(hostname)
         [Socket::AF_INET6, Socket::AF_INET].any? { |family| plan.endpoint_available?(family, resolved) }
       }
     end
