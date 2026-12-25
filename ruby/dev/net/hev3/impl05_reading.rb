@@ -861,14 +861,13 @@ class HTTPClient
     attr_reader :query_record_types
 
     # ConnectionPlanner#initialize
-    def initialize(query_record_types, client, origin_port:, nat64_prefix: nil)
+    def initialize(query_record_types, client, origin_port:)
       # HTTPClientから受け取る情報
       @client = client # HTTPClientインスタンス
       @origin_port = origin_port
 
       # 名前解決の管理
       @query_record_types = query_record_types # 名前解決の問い合わせ対象となるDNSレコード種別
-      @query_record_types << A_TYPE if nat64_prefix && !@query_record_types.include?(A_TYPE)
       @queried_hostnames = [HOST]
       @resolved_addresses = {}
       @name_resolution_status = NameResolutionStatus.new # レコード種別ごとの名前解決進捗管理
@@ -879,7 +878,7 @@ class HTTPClient
       @plan_order = {} # { [#{ホスト名}, #{優先度}, #{Resolv::DNS::Resource::IN::HTTPS}] => 乱数 (ソート時に使う) }
 
       # NAT64の管理
-      @nat64_prefix = nat64_prefix # 検出されたPREF64
+      @nat64_prefix = nil # 検出されたPREF64
       @nat64_retries = [] # IPv4の接続試行時にENETUNREACHが発生した場合にNAT64経由で再試行する接続先
 
       # AliasModeの管理

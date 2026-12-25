@@ -811,12 +811,11 @@ class HTTPClient
 
     attr_reader :query_record_types
 
-    def initialize(query_record_types, client, origin_port:, nat64_prefix: nil)
+    def initialize(query_record_types, client, origin_port:)
       @client = client
       @origin_port = origin_port
 
       @query_record_types = query_record_types
-      @query_record_types << A_TYPE if nat64_prefix && !@query_record_types.include?(A_TYPE)
       @queried_hostnames = [HOST]
       @resolved_addresses = {}
       @name_resolution_status = NameResolutionStatus.new
@@ -824,7 +823,7 @@ class HTTPClient
       @connection_plans = {}
       @plan_order = {}
 
-      @nat64_prefix = nat64_prefix
+      @nat64_prefix = nil
       @nat64_retries = []
 
       @alias_redirect_count = 0
