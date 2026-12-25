@@ -797,10 +797,11 @@ class HTTPClient
 
       # ConnectionPlan#unselected_endpoint
       # 指定されたファミリの未選択アドレスを1つ返す
-      #   resolved = {
-      #     AAAA_TYPE => { アドレスリテラル => #<Resolv::IPv6>, アドレスリテラル (合成済み) => #<Resolv::IPv4> },
-      #     A_TYPE    => { アドレスリテラル => #<Resolv::IPv4> }
-      #   }
+      #   - resolved = レコード種別ごとに { 名前解決で取得したアドレス => 接続候補となるアドレス } を持つ
+      #     {
+      #       AAAA_TYPE => { #<Resolv::IPv6> => #<Resolv::IPv6>, #<Resolv::IPv6> => #<Resolv::IPv4> (逆合成) },
+      #       A_TYPE    => { #<Resolv::IPv4> => #<Resolv::IPv4>. #<Resolv::IPv4> => #<Resolv::IPv6> }
+      #     }
       def unselected_endpoint(family, resolved)
         version = family == Socket::AF_INET6 ? Resolv::IPv6 : Resolv::IPv4
 
@@ -840,16 +841,11 @@ class HTTPClient
     ].freeze
 
     def self.build_connection_target_addresses(addresses, prefix)
-      addresses.to_h { |address| [address.to_s, desynthesize_with_nat64_prefix(address, prefix)] }
+      addresses.to_h { |address| [address, desynthesize_with_nat64_prefix(address, prefix)] }
     end
 
     def self.rebuild_connection_target_addresses(addresses, prefix)
-      original_addresses = addresses.keys.map do |literal|
-        parsed = IPAddr.new(literal)
-        klass = parsed.ipv4? ? Resolv::IPv4 : Resolv::IPv6
-        klass.create(parsed.to_s)
-      end
-      build_connection_target_addresses(original_addresses, prefix)
+      build_connection_target_addresses(addresses.keys, prefix)
     end
 
     def self.desynthesize_with_nat64_prefix(address, nat64_prefix)

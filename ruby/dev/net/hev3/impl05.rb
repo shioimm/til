@@ -774,16 +774,11 @@ class HTTPClient
     ].freeze
 
     def self.build_connection_target_addresses(addresses, prefix)
-      addresses.to_h { |address| [address.to_s, desynthesize_with_nat64_prefix(address, prefix)] }
+      addresses.to_h { |address| [address, desynthesize_with_nat64_prefix(address, prefix)] }
     end
 
     def self.rebuild_connection_target_addresses(addresses, prefix)
-      original_addresses = addresses.keys.map do |literal|
-        parsed = IPAddr.new(literal)
-        klass = parsed.ipv4? ? Resolv::IPv4 : Resolv::IPv6
-        klass.create(parsed.to_s)
-      end
-      build_connection_target_addresses(original_addresses, prefix)
+      build_connection_target_addresses(addresses.keys, prefix)
     end
 
     def self.desynthesize_with_nat64_prefix(address, nat64_prefix)
