@@ -296,7 +296,7 @@ class HTTPClient
   def resolve_nat64_prefix_asynchronously!
     @nat64_discovery.start!
 
-    query_asynchronously!(NAT64_PREFIX_RESULT, "ipv4only.arpa") do
+    query_asynchronously!(NAT64_PREFIX_RESULT, NAT64PrefixDiscovery::WELL_KNOWN_HOSTNAME) do
       [detect_nat64_prefix!]
     end
   end
@@ -433,6 +433,22 @@ class HTTPClient
     end
   end
 
+  def ipv4_address_available?
+    if @ipv4_address_available.nil?
+      available_address_families.include?(Socket::AF_INET)
+    else
+      @ipv4_address_available
+    end
+  end
+
+  def ipv6_address_available?
+    if @ipv6_address_available.nil?
+      available_address_families.include?(Socket::AF_INET6)
+    else
+      @ipv6_address_available
+    end
+  end
+
   def available_address_families
     @available_address_families ||= Socket.getifaddrs.filter_map { |ifaddr|
       next if (ifaddr.flags & Socket::IFF_UP).zero?
@@ -446,18 +462,6 @@ class HTTPClient
 
       addr.afamily
     }.uniq
-  end
-
-  def ipv4_address_available?
-    return @ipv4_address_available unless @ipv4_address_available.nil?
-
-    available_address_families.include?(Socket::AF_INET)
-  end
-
-  def ipv6_address_available?
-    return @ipv6_address_available unless @ipv6_address_available.nil?
-
-    available_address_families.include?(Socket::AF_INET6)
   end
 
   def detect_nat64_prefix!
@@ -562,7 +566,8 @@ class HTTPClient
 
     def add(type, hostname, records: [], error: nil)
       @mutex.synchronize do
-        @results.push ResolutionResult.new(type:, hostname:, records:, error:)
+        result = ResolutionResult.new(type:, hostname:, records:, error:)
+        @results.push(result)
         @wpipe.putc(HOSTNAME_RESOLUTION_QUEUE_UPDATED) unless @wpipe.closed?
       rescue Errno::EPIPE
         # rpipe is closed
@@ -596,6 +601,8 @@ class HTTPClient
   end
 
   class NAT64PrefixDiscovery
+    WELL_KNOWN_HOSTNAME = "ipv4only.arpa"
+
     WELL_KNOWN_IPV4_ADDRESSES = [
       IPAddr.new("192.0.0.170").to_i,
       IPAddr.new("192.0.0.171").to_i,
@@ -618,7 +625,7 @@ class HTTPClient
     end
 
     def discover!
-      records = @resolver.getresources("ipv4only.arpa", AAAA_TYPE)
+      records = @resolver.getresources(WELL_KNOWN_HOSTNAME, AAAA_TYPE)
       extract_prefix!(records)
     end
 
