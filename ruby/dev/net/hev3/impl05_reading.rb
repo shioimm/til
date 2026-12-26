@@ -834,7 +834,9 @@ class HTTPClient
       end
 
       def last_family
-        case @selected_endpoints.last
+        return if @selected_endpoints.empty?
+
+        case @address_translator.desynthesize(@selected_endpoints.last)
         when Resolv::IPv4 then Socket::AF_INET
         when Resolv::IPv6 then Socket::AF_INET6
         end
@@ -847,13 +849,17 @@ class HTTPClient
 
       # ConnectionPlan#selected_endpoint?
       def selected_endpoint?(address)
+        @selected_endpoints.any? { @address_translator.desynthesize(it) == address }
+      end
+
+      # NAT64再試行の重複確認では、合成先のIPv6アドレス自体を選択したか調べる
+      def selected_original_endpoint?(address)
         @selected_endpoints.include?(address)
       end
 
       def update_addresses_for_nat64!
         @ipv6_address_hints = ConnectionPlanner.build_connection_target_addresses(@ipv6_address_hints, @address_translator)
         @ipv4_address_hints = ConnectionPlanner.build_connection_target_addresses(@ipv4_address_hints, @address_translator)
-        @selected_endpoints.map! { @address_translator.desynthesize(it) }
         @ipv4_hints_pending = false
       end
 
@@ -1023,7 +1029,7 @@ class HTTPClient
       end
     end
 
-    # Check for DNS64 addresses already tried before rewriting the selection history.
+    # Skip a retry only if this plan already selected the synthesized IPv6 address.
     def discard_attempted_nat64_retries!
       return if @nat64_retries.empty?
 
@@ -1032,7 +1038,7 @@ class HTTPClient
           next false unless ctx == plan.ctx && host == hostname && port == plan.port
 
           synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
-          plan.selected_endpoint?(synthesized_address)
+          plan.selected_original_endpoint?(synthesized_address)
         end
       end
     end
