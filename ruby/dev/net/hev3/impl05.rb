@@ -131,15 +131,6 @@ class HTTPClient
 
       puts "[DEBUG] #{count}: ends_at #{ends_at || 'nil'}" if DEBUG
 
-      puts "[DEBUG] #{count}: ** Start to wait **" if DEBUG
-      puts "[DEBUG] #{count}: IO.select(#{@network_query_result_channel.notifier}, #{@tcp_connecting_sockets}, nil, 0)" if DEBUG
-      puts "[DEBUG] #{count}: connection_attempt_delay_expires_at #{@connection_attempt_delay_expires_at || 'nil'}" if DEBUG
-
-      waiting_rfds = (@network_query_result_channel.notifier || []) +
-        @tls_handshaking_sockets.select { |_, direction| direction == :read }.keys
-      waiting_wfds = @tcp_connecting_sockets.keys +
-        @tls_handshaking_sockets.select { |_, direction| direction == :write }.keys
-
       if @tcp_connecting_sockets.empty? && @tls_handshaking_sockets.empty? && !wait_for_query_results?
         # No delay remains: try the next connection target without waiting for IO.
         next if ends_at.nil?
@@ -148,6 +139,17 @@ class HTTPClient
           raise last_error || SocketError.new("no addresses resolved for #{HOST}")
         end
       end
+
+      puts "[DEBUG] #{count}: ** Start to wait **" if DEBUG
+      puts "[DEBUG] #{count}: IO.select(#{@network_query_result_channel.notifier}, #{@tcp_connecting_sockets}, nil, 0)" if DEBUG
+      puts "[DEBUG] #{count}: connection_attempt_delay_expires_at #{@connection_attempt_delay_expires_at || 'nil'}" if DEBUG
+
+      waiting_rfds =
+        (@network_query_result_channel.notifier || []) +
+        @tls_handshaking_sockets.select { |_, direction| direction == :read }.keys
+      waiting_wfds =
+        @tcp_connecting_sockets.keys +
+        @tls_handshaking_sockets.select { |_, direction| direction == :write }.keys
 
       readable_fds, writable_fds, _ = IO.select(
         waiting_rfds, waiting_wfds, nil, second_to_timeout(current_clock_time, ends_at),
