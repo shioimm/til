@@ -716,6 +716,10 @@ class HTTPClient
       @desynthesized_addresses[address] ||= desynthesize_ipv6(address)
     end
 
+    def same_endpoint?(a, b)
+      a == b || desynthesize(a) == desynthesize(b)
+    end
+
     def synthesis_excluded?(address)
       ipv4_address = IPAddr.new(address.to_s)
       NAT64_SYNTHESIS_EXCLUDED_IPV4_RANGES.any? { it.include?(ipv4_address) }
@@ -759,7 +763,7 @@ class HTTPClient
       end
 
       def ipv4_address_hints
-        @ipv4_hints_pending ? {} : @ipv4_address_hints
+        @ipv4_hints_pending ? [] : @ipv4_address_hints
       end
 
       def update_address_hints(resolved_types:)
@@ -795,7 +799,7 @@ class HTTPClient
       end
 
       def selected_endpoint?(address)
-        @selected_endpoints.any? { @address_translator.desynthesize(it) == address }
+        @selected_endpoints.any? { @address_translator.same_endpoint?(it, address) }
       end
 
       def selected_original_endpoint?(address)
@@ -803,8 +807,6 @@ class HTTPClient
       end
 
       def update_addresses_for_nat64!
-        @ipv6_address_hints = ConnectionPlanner.build_connection_target_addresses(@ipv6_address_hints, @address_translator)
-        @ipv4_address_hints = ConnectionPlanner.build_connection_target_addresses(@ipv4_address_hints, @address_translator)
         @ipv4_hints_pending = false
       end
 
@@ -817,8 +819,13 @@ class HTTPClient
           hints = (record_type == AAAA_TYPE) ? ipv6_address_hints : ipv4_address_hints
           addresses = resolved.fetch(record_type, hints)
 
-          address = addresses.each_value.find { it.is_a?(address_class) && !selected_endpoint?(it) }
-          return address if address
+          addresses.each do |original_address|
+            address = @address_translator.desynthesize(original_address)
+            next unless address.is_a?(address_class)
+            next if selected_endpoint?(address)
+
+            return address
+          end
         end
 
         nil
@@ -832,10 +839,6 @@ class HTTPClient
     # mandatory, alpn, no-default-alpn, port, ipv4hint, ipv6hint
     SUPPORTED_SVC_PARAM_KEYS = [0, 1, 2, 3, 4, 6].freeze
     MAX_ALIAS_REDIRECTS = 8 # RFC 9460
-
-    def self.build_connection_target_addresses(addresses, translator)
-      addresses.to_h { |address| [address, translator.desynthesize(address)] }
-    end
 
     attr_reader :query_record_types
 
@@ -863,7 +866,6 @@ class HTTPClient
 
       @address_translator.nat64_prefix = prefix
 
-      update_resolved_addresses_for_nat64!
       discard_attempted_nat64_retries!
       update_plans_for_nat64!
       resolve_ipv4_addresses! unless @query_record_types.include?(A_TYPE)
@@ -934,12 +936,6 @@ class HTTPClient
     end
 
     private
-
-    def update_resolved_addresses_for_nat64!
-      @resolved_addresses.each_value do |resolved|
-        resolved.transform_values! { ConnectionPlanner.build_connection_target_addresses(it, @address_translator) }
-      end
-    end
 
     # Skip a retry only if this plan already selected the synthesized IPv6 address.
     def discard_attempted_nat64_retries!
@@ -1027,7 +1023,7 @@ class HTTPClient
 
     def update(hostname, type, addresses)
       @resolved_addresses[hostname] ||= {}
-      @resolved_addresses[hostname][type] = ConnectionPlanner.build_connection_target_addresses(addresses, @address_translator)
+      @resolved_addresses[hostname][type] = addresses.uniq
     end
 
     def handle_empty_https_rr!(result)
@@ -1139,16 +1135,16 @@ class HTTPClient
         return if extract_alpn_protocols_from_rr(https_rr).empty?
       end
 
-      ipv6_hint_addresses = ipv6_addresses_usable? && https_rr&.params&.[](6)&.addresses
-      ipv4_hint_addresses = https_rr&.params&.[](4)&.addresses
+      ipv6_hint_addresses = ipv6_addresses_usable? && https_rr&.params&.[](6)&.addresses || []
+      ipv4_hint_addresses = https_rr&.params&.[](4)&.addresses || []
 
       ConnectionPlan.new(
         rr: https_rr,
         port: https_rr&.params&.[](3)&.port || @origin_port,
         ctx: build_ssl_context,
         address_translator: @address_translator,
-        ipv6_address_hints: ConnectionPlanner.build_connection_target_addresses(ipv6_hint_addresses || [], @address_translator),
-        ipv4_address_hints: ConnectionPlanner.build_connection_target_addresses(ipv4_hint_addresses || [], @address_translator),
+        ipv6_address_hints: ipv6_hint_addresses.uniq,
+        ipv4_address_hints: ipv4_hint_addresses.uniq,
         ipv4_hints_pending: !ipv4_addresses_usable?,
       )
     end
