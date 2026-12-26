@@ -820,9 +820,9 @@ class HTTPClient
 
           addresses.each do |original_address|
             address = @address_translator.desynthesize(original_address)
+
             next unless address.is_a?(address_class)
             next if selected_endpoint?(address)
-
             return address
           end
         end

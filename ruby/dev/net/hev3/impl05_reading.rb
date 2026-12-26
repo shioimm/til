@@ -758,16 +758,18 @@ class HTTPClient
       end
     end
 
+    # AddressTranslator#desynthesize
     def desynthesize(address)
       return address unless @nat64_prefix
       return address if address.is_a?(Resolv::IPv4)
 
       # PREF64に一致しないIPv6アドレスも判定結果を再利用する
-      @desynthesized_addresses[address] ||= desynthesize_ipv6(address)
+      @desynthesized_addresses[address] ||= desynthesize_ipv6(address) # => AddressTranslator#desynthesize_ipv6
     end
 
+    # AddressTranslator#same_endpoint?
     def same_endpoint?(a, b)
-      a == b || desynthesize(a) == desynthesize(b)
+      a == b || desynthesize(a) == desynthesize(b) # => AddressTranslator#desynthesize
     end
 
     def synthesis_excluded?(address)
@@ -777,16 +779,24 @@ class HTTPClient
 
     private
 
+    # AddressTranslator#desynthesize_ipv6
+    #   - address = #<Resolv::IPv6>
     def desynthesize_ipv6(address)
-      ipv6_address = IPAddr.new_ntoh(address.address)
-      prefix = IPAddr.new(@nat64_prefix)
-      prefix_len = prefix.prefix
+      ipv6_address = IPAddr.new_ntoh(address.address) # Resolv::IPv6をIPAddrに変換
+      prefix = IPAddr.new(@nat64_prefix) # NAT64 prefixをIPAddrに変換
+      prefix_len = prefix.prefix # プレフィックス長を取得
+
+      # NAT64 prefixがIPv6アドレスである && 対応しているプレフィックス長である
       return address unless prefix.ipv6? && NAT64_PREFIX_LENGTHS.include?(prefix_len)
+
+      # IPv6アドレスがNAT64 prefixに含まれる
       return address unless prefix.include?(ipv6_address)
 
-      addr_int = AddrInt.new(ipv6_address.to_i)
+      addr_int = AddrInt.new(ipv6_address.to_i) # IPv6アドレスをAddrIntに変換
+      # uオクテットが0である
       return address unless addr_int.u_octet_zero?
 
+      # 合成IPv6アドレスからIPv4アドレスを取得
       # RFC 6052 Section 2.2: ignore suffix bits when extracting IPv4.
       ipv4_address = IPAddr.new(addr_int.embedded_ipv4(prefix_len), Socket::AF_INET)
       Resolv::IPv4.create(ipv4_address.to_s)
@@ -857,6 +867,7 @@ class HTTPClient
       # ConnectionPlan#selected_endpoint?
       def selected_endpoint?(address)
         @selected_endpoints.any? { @address_translator.same_endpoint?(it, address) }
+        # => AddressTranslator#same_endpoint?
       end
 
       # NAT64再試行の重複確認では、合成先のIPv6アドレス自体を選択したか調べる
@@ -868,11 +879,8 @@ class HTTPClient
 
       # ConnectionPlan#unselected_endpoint
       # 指定されたファミリの未選択アドレスを1つ返す
-      #   - resolved はレコード種別ごとに名前解決で取得した元のアドレスを配列で保持する
-      #     {
-      #       AAAA_TYPE => [#<Resolv::IPv6>, ...],
-      #       A_TYPE    => [#<Resolv::IPv4>, ...]
-      #     }
+      #   - resolved はレコード種別ごとに名前解決で取得したアドレスを配列で保持する
+      #     { AAAA_TYPE => [#<Resolv::IPv6>, ...], A_TYPE => [#<Resolv::IPv4>, ...] }
       def unselected_endpoint(family, resolved)
         version = family == Socket::AF_INET6 ? Resolv::IPv6 : Resolv::IPv4
 
@@ -882,14 +890,15 @@ class HTTPClient
           # => ConnectionPlan#ipv6_address_hints
           # => ConnectionPlan#ipv4_address_hints
 
+          # addresses = resolvedから取得したアドレスの配列 || アドレスヒントの配列
           addresses = resolved.fetch(record_type, hints)
 
           addresses.each do |original_address|
             # DNS64で合成されたIPv6アドレスは逆合成してからファミリと選択履歴を確認する
-            address = @address_translator.desynthesize(original_address)
+            address = @address_translator.desynthesize(original_address) # => AddressTranslator#desynthesize
+
             next unless address.is_a?(version)
             next if selected_endpoint?(address) # => ConnectionPlan#selected_endpoint?
-
             return address
           end
         end
@@ -1018,6 +1027,8 @@ class HTTPClient
       @connection_plans.any? { |(hostname, _priority, _https_rr), plan|
         # ホスト名に対応する名前解決結果を取得
         resolved = fetch_addresses(hostname) # => ConnectionPlanner#fetch_addresses
+        # resolved はレコード種別ごとに名前解決で取得したアドレスの配列
+        # { AAAA_TYPE => [#<Resolv::IPv6>, ...], A_TYPE => [#<Resolv::IPv4>, ...] }
 
         # IPv6とIPv4それぞれに未選択の接続候補が存在するか確認する
         [Socket::AF_INET6, Socket::AF_INET].any? { |family|
