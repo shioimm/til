@@ -747,14 +747,14 @@ class HTTPClient
     class ConnectionPlan
       attr_reader :rr, :port, :ctx
 
-      def initialize(rr:, port:, ctx:, address_translator:, ipv6_address_hints:, ipv4_address_hints:, ipv4_hints_pending:)
+      def initialize(rr:, port:, ctx:, address_translator:, ipv6_address_hints:, ipv4_address_hints:, ipv4_address_available:)
         @rr = rr
         @port = port
         @ctx = ctx
         @address_translator = address_translator
         @ipv6_address_hints = ipv6_address_hints
         @ipv4_address_hints = ipv4_address_hints
-        @ipv4_hints_pending = ipv4_hints_pending
+        @ipv4_address_available = ipv4_address_available
         @selected_endpoints = []
       end
 
@@ -763,7 +763,11 @@ class HTTPClient
       end
 
       def ipv4_address_hints
-        @ipv4_hints_pending ? [] : @ipv4_address_hints
+        if @ipv4_address_available || @address_translator.nat64_prefix
+          @ipv4_address_hints
+        else
+          []
+        end
       end
 
       def update_address_hints(resolved_types:)
@@ -773,7 +777,6 @@ class HTTPClient
 
         if resolved_types.include?(A_TYPE)
           @ipv4_address_hints.clear
-          @ipv4_hints_pending = false
         end
       end
 
@@ -804,10 +807,6 @@ class HTTPClient
 
       def selected_original_endpoint?(address)
         @selected_endpoints.include?(address)
-      end
-
-      def update_addresses_for_nat64!
-        @ipv4_hints_pending = false
       end
 
       private
@@ -846,6 +845,8 @@ class HTTPClient
       @client = client
       @origin_port = origin_port
 
+      # PREF64取得後にA_TYPEが追加されるため、初期の問い合わせ種別からIPv4の送信元候補の有無を記録する
+      @ipv4_address_available = query_record_types.include?(A_TYPE)
       @query_record_types = query_record_types
       @queried_hostnames = [HOST]
       @resolved_addresses = {}
@@ -867,7 +868,11 @@ class HTTPClient
       @address_translator.nat64_prefix = prefix
 
       discard_attempted_nat64_retries!
-      update_plans_for_nat64!
+
+      if @connection_plans.each_value.any? { |plan| plan.ipv4_address_hints.any? }
+        @name_resolution_status.mark_resolved(A_TYPE)
+      end
+
       resolve_ipv4_addresses! unless @query_record_types.include?(A_TYPE)
     end
 
@@ -948,13 +953,6 @@ class HTTPClient
           synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
           plan.selected_original_endpoint?(synthesized_address)
         end
-      end
-    end
-
-    def update_plans_for_nat64!
-      @connection_plans.each_value do |plan|
-        plan.update_addresses_for_nat64!
-        @name_resolution_status.mark_resolved(A_TYPE) if plan.ipv4_address_hints.any?
       end
     end
 
@@ -1077,10 +1075,6 @@ class HTTPClient
       @query_record_types.include?(AAAA_TYPE)
     end
 
-    def ipv4_addresses_usable?
-      !@address_translator.nat64_prefix.nil? || @query_record_types.include?(A_TYPE)
-    end
-
     def queried_hostname?(hostname)
       @queried_hostnames.include?(hostname)
     end
@@ -1145,7 +1139,7 @@ class HTTPClient
         address_translator: @address_translator,
         ipv6_address_hints: ipv6_hint_addresses.uniq,
         ipv4_address_hints: ipv4_hint_addresses.uniq,
-        ipv4_hints_pending: !ipv4_addresses_usable?,
+        ipv4_address_available: @ipv4_address_available,
       )
     end
 
