@@ -1128,10 +1128,16 @@ class HTTPClient
         add_service_plan(hostname, plan) # => ConnectionPlanner#add_service_plan
       end
 
-      # AliasModeを辿った先でServiceModeのHTTP RRを取得した場合も
+      # AliasModeを辿った先でServiceModeのHTTPS RRを取得した場合も
       # AliasModeのリダイレクト先に対するフォールバック用の接続候補を用意する
       if result.success? && @alias_redirect_count.positive?
-        add_alias_fallback_plan(result.hostname) # => ConnectionPlanner#add_alias_fallback_plan
+        @alias_fallback_hostname = result.hostname
+        add_fallback_plan(result.hostname) # => ConnectionPlanner#add_fallback_plan
+
+        # フォールバック先のアドレスをまだ問い合わせていなければ開始する
+        resolve_target_addresses!(result.hostname) unless queried_hostname?(result.hostname)
+        # => ConnectionPlanner#queried_hostname?
+        # => ConnectionPlanner#resolve_target_addresses!
       end
 
       @name_resolution_status.mark_resolved(result.type) # => NameResolutionStatus#mark_resolved
@@ -1159,8 +1165,7 @@ class HTTPClient
           # ホスト名がオリジン (フォールバック用の接続候補)
           # もしくは名前解決したホスト名に対応するConnectionPlanが1つも存在しない
 
-          key = [result.hostname, Float::INFINITY] # HTTPS RR由来の接続候補よりも優先度が低い
-          @connection_plans[key] ||= build_connection_plan! # => ConnectionPlanner#build_connection_plan!
+          add_fallback_plan(result.hostname) # => ConnectionPlanner#add_fallback_plan
         end
       end
 
@@ -1235,16 +1240,10 @@ class HTTPClient
       # => ConnectionPlanner#resolve_target_addresses!
     end
 
-    # ConnectionPlanner#add_alias_fallback_plan
-    def add_alias_fallback_plan(hostname)
-      @alias_fallback_hostname = hostname
-      key = [hostname, Float::INFINITY]
+    # ConnectionPlanner#add_fallback_plan
+    def add_fallback_plan(hostname)
+      key = [hostname, Float::INFINITY] # HTTPS RR由来の接続候補よりも優先度が低い
       @connection_plans[key] ||= build_connection_plan! # => ConnectionPlanner#build_connection_plan!
-
-      # まだhostnameの名前解決を開始していなかった場合は開始
-      resolve_target_addresses!(hostname) unless queried_hostname?(hostname)
-      # => ConnectionPlanner#queried_hostname?
-      # => ConnectionPlanner#resolve_target_addresses!
     end
 
     # ConnectionPlanner#ipv6_addresses_usable?

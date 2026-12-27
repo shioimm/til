@@ -990,7 +990,9 @@ class HTTPClient
       end
 
       if result.success? && @alias_redirect_count.positive?
-        add_alias_fallback_plan(result.hostname)
+        @alias_fallback_hostname = result.hostname
+        add_fallback_plan(result.hostname)
+        resolve_target_addresses!(result.hostname) unless queried_hostname?(result.hostname)
       end
 
       @name_resolution_status.mark_resolved(result.type)
@@ -1009,8 +1011,7 @@ class HTTPClient
         store_resolved_addresses(result.hostname, result.type, addresses)
 
         if result.hostname == HOST || @connection_plans.keys.none? { |(hostname, _)| hostname == result.hostname }
-          key = [result.hostname, Float::INFINITY]
-          @connection_plans[key] ||= build_connection_plan!
+          add_fallback_plan(result.hostname)
         end
       end
 
@@ -1066,12 +1067,9 @@ class HTTPClient
       resolve_target_addresses!(hostname) unless queried_hostname?(hostname)
     end
 
-    def add_alias_fallback_plan(hostname)
-      @alias_fallback_hostname = hostname
+    def add_fallback_plan(hostname)
       key = [hostname, Float::INFINITY]
       @connection_plans[key] ||= build_connection_plan!
-
-      resolve_target_addresses!(hostname) unless queried_hostname?(hostname)
     end
 
     def ipv6_addresses_usable?
