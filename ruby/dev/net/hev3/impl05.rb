@@ -807,7 +807,7 @@ class HTTPClient
         @selected_endpoints.any? { @address_translator.same_endpoint?(it, address) }
       end
 
-      def selected_original_endpoint?(address)
+      def selected_exact_endpoint?(address)
         @selected_endpoints.include?(address)
       end
 
@@ -950,10 +950,10 @@ class HTTPClient
 
       @connection_plans.each do |(hostname, _priority, _https_rr), plan|
         @nat64_retries.delete_if do |ctx, address, host, port|
-          next false unless ctx == plan.ctx && host == hostname && port == plan.port
-
-          synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
-          plan.selected_original_endpoint?(synthesized_address)
+          if ctx == plan.ctx && host == hostname && port == plan.port
+            synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
+            plan.selected_exact_endpoint?(synthesized_address)
+          end
         end
       end
     end

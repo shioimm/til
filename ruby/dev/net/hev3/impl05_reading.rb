@@ -168,7 +168,6 @@ class HTTPClient
         @tcp_connecting_sockets.keys +
         @tls_handshaking_sockets.select { |_, direction| direction == :write }.keys
 
-      # WIP
       readable_fds, writable_fds, _ = IO.select(
         waiting_rfds, waiting_wfds, nil, second_to_timeout(current_clock_time, ends_at),
       )
@@ -181,6 +180,7 @@ class HTTPClient
       puts "[DEBUG] #{count}: writable_fds #{writable_fds || 'nil'}" if DEBUG
       puts "[DEBUG] #{count}: tcp_connecting_sockets #{@tcp_connecting_sockets}" if DEBUG
 
+      # WIP
       ssl_writable_sockets, tcp_writable_sockets = (writable_fds || []).partition {
         @tls_handshaking_sockets.key?(it)
       }
@@ -227,6 +227,7 @@ class HTTPClient
         @tls_handshaking_sockets.key?(it)
       }
 
+      # WIP
       (ssl_ready_sockets + ssl_writable_sockets).uniq.each do |ssl_socket|
         break if @tls_connected_socket
 
@@ -244,20 +245,27 @@ class HTTPClient
 
       puts "[DEBUG] #{count}: ** Check for hostname resolution finish **" if DEBUG
       puts "[DEBUG] #{count}: hostname_resolved #{hostname_resolved}" if DEBUG
-      if hostname_resolved.any?
-        while (result = @network_query_result_channel.get)
+      if hostname_resolved.any? # WIP
+        while (result = @network_query_result_channel.get) # => NetworkQueryResultChannel#get
+          # result = HTTPClient::NetworkQueryResultChannel::ResolutionResult(:type, :hostname, :records, :error)
+
           raise result.error if result.unexpected_error?
 
           if result.type == NAT64_PREFIX_RESULT
             prefix = result.success? ? result.records.first : nil
+            # result.records.first = [detect_nat64_prefix!]
 
             if prefix
-              @connection_planner.apply_nat64_prefix!(prefix)
+              # PREF64を取得できた
+              @connection_planner.apply_nat64_prefix!(prefix) # => ConnectionPlanner#apply_nat64_prefix!
             else
-              @connection_planner.discard_nat64_retries
+              # PREF64を特定できなかった
+              @connection_planner.discard_nat64_retries # => ConnectionPlanner#discard_nat64_retries
+              # ConnectionPlannerの@nat64_retriesをクリアする
             end
 
-            @nat64_discovery.complete!(prefix)
+            @nat64_discovery.complete!(prefix) # => NAT64PrefixDiscovery#complete!
+            # PREF64を保存して進捗を:completedにする
           else
             @connection_planner.add(result)
             last_error = result.error unless result.success?
@@ -620,6 +628,7 @@ class HTTPClient
       end
     end
 
+    # NetworkQueryResultChannel#get
     def get
       return nil if @results.empty?
 
@@ -678,6 +687,7 @@ class HTTPClient
       extract_prefix!(records) # => NAT64PrefixDiscovery#extract_prefix! PREF64を抽出
     end
 
+    # NAT64PrefixDiscovery#complete!
     def complete!(prefix)
       @prefix = prefix
       @status = :completed
@@ -722,6 +732,7 @@ class HTTPClient
       @resolved_types = Set.new
     end
 
+    # NameResolutionStatus#mark_resolved
     def mark_resolved(type)
       @resolved_types << type
     end
@@ -756,6 +767,7 @@ class HTTPClient
       @desynthesized_addresses.clear
     end
 
+    # AddressTranslator#synthesize
     def synthesize(address)
       @synthesized_addresses[address] ||= begin
         ipv4_int = IPAddr.new_ntoh(address.address).to_i
@@ -875,8 +887,9 @@ class HTTPClient
         # => AddressTranslator#same_endpoint?
       end
 
+      # ConnectionPlan#selected_exact_endpoint?
       # NAT64再試行の重複確認では、合成先のIPv6アドレス自体を選択したか調べる
-      def selected_original_endpoint?(address)
+      def selected_exact_endpoint?(address)
         @selected_endpoints.include?(address)
       end
 
@@ -953,18 +966,23 @@ class HTTPClient
       @alias_fallback_hostname = nil
     end
 
+    # ConnectionPlanner#apply_nat64_prefix
     def apply_nat64_prefix!(prefix)
       return if prefix.nil? || prefix == @address_translator.nat64_prefix
 
+      # AddressTranslator にPREF64を設定
       @address_translator.nat64_prefix = prefix
 
-      discard_attempted_nat64_retries!
+      # NAT64経由で再試行する予定の接続先のうち、合成後のIPv6アドレスを既に試行しているエンドポイントを除外する
+      discard_attempted_nat64_retries! # => ConnectionPlanner#discard_attempted_nat64_retries
 
+      # PREF64の取得によって新たにIPv4アドレスヒントが利用可能になった場合、それを名前解決の進捗に反映させる
       if @connection_plans.each_value.any? { |plan| plan.ipv4_address_hints.any? }
-        @name_resolution_status.mark_resolved(A_TYPE)
+        @name_resolution_status.mark_resolved(A_TYPE) # => NameResolutionStatus#mark_resolved
       end
 
       resolve_ipv4_addresses! unless @query_record_types.include?(A_TYPE)
+      # => ConnectionPlanner#resolve_ipv4_addresses!
     end
 
     def add(result)
@@ -986,6 +1004,7 @@ class HTTPClient
       @nat64_retries << target
     end
 
+    # ConnectionPlanner#discard_nat64_retries
     def discard_nat64_retries
       @nat64_retries.clear
     end
@@ -1044,25 +1063,35 @@ class HTTPClient
 
     private
 
+    # ConnectionPlanner#discard_attempted_nat64_retries!
     # Skip a retry only if this plan already selected the synthesized IPv6 address.
+    # NAT64経由で再試行する予定の接続先のうち、合成後のIPv6アドレスを既に試行しているエンドポイントを除外する
     def discard_attempted_nat64_retries!
+      # @nat64_retries = IPv4でTCP接続試行を行い、即座にENETUNREACHが発生した接続先
+      # [[#<SSLContext>, #<Resolv::IPv4>, ホスト名, ポート番号], ...]
       return if @nat64_retries.empty?
 
       @connection_plans.each do |(hostname, _priority, _https_rr), plan|
         @nat64_retries.delete_if do |ctx, address, host, port|
-          next false unless ctx == plan.ctx && host == hostname && port == plan.port
+          if ctx == plan.ctx && host == hostname && port == plan.port
+            synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
+            # => AddressTranslator#synthesize
 
-          synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
-          plan.selected_original_endpoint?(synthesized_address)
+            # 合成先のIPv6アドレスを選択済みなら再試行候補から削除する
+            plan.selected_exact_endpoint?(synthesized_address)
+            # => ConnectionPlan#selected_exact_endpoint?
+          end
         end
       end
     end
 
+    # ConnectionPlanner#resolve_ipv4_addresses!
     def resolve_ipv4_addresses!
       @query_record_types << A_TYPE
 
       @queried_hostnames.each do |hostname|
         @client.resolve_hostname_asynchronously!(A_TYPE, hostname)
+        # => HTTPClient#resolve_hostname_asynchronously!
       end
     end
 
