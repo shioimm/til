@@ -1097,9 +1097,10 @@ class HTTPClient
       end
     end
 
+    # ConnectionPlanner#add_https_result
     def add_https_result(result)
-      if result.records.empty?
-        handle_empty_https_rr!(result)
+      if result.records.empty? # HTTPS RRの問い合わせ結果が空だった場合
+        handle_empty_https_rr!(result) # => ConnectionPlanner#handle_empty_https_rr!
         return
       end
 
@@ -1107,24 +1108,33 @@ class HTTPClient
       # all ServiceMode records in the same set MUST be ignored.
       # Section 2.4.2: if multiple AliasMode records are present, pick one at random.
       if (alias_record = result.records.select(&:alias_mode?).sample)
-        resolve_alias!(alias_record)
+        resolve_alias!(alias_record) # => ConnectionPlanner#resolve_alias!
         return
       end
 
+      # mandatoryやALPNの条件を満たさないレコードを除外してConnectionPlanを作成
       available_plans = result.records.filter_map { |rr| build_connection_plan!(rr) }
+      # => ConnectionPlanner#build_connection_plan!
+
+      # 作成したConnectionPlannを優先度でソート
       sorted_plans = available_plans.sort_by { |plan| plan.rr.priority }
 
       sorted_plans.each do |plan|
         target_name = plan.rr.target.to_s
+        # TargetNameが`.`の場合は問い合わせ対象のホスト名を使用する
         hostname = target_name.empty? ? result.hostname : target_name
-        add_service_plan(hostname, plan)
+
+        # @connection_plansにConnectionPlanを登録
+        add_service_plan(hostname, plan) # => ConnectionPlanner#add_service_plan
       end
 
+      # AliasModeを辿った先でServiceModeのHTTP RRを取得した場合も
+      # AliasModeのリダイレクト先に対するフォールバック用の接続候補を用意する
       if result.success? && @alias_redirect_count.positive?
-        add_alias_fallback_plan(result.hostname)
+        add_alias_fallback_plan(result.hostname) # => ConnectionPlanner#add_alias_fallback_plan
       end
 
-      @name_resolution_status.mark_resolved(result.type)
+      @name_resolution_status.mark_resolved(result.type) # => NameResolutionStatus#mark_resolved
     end
 
     # ConnectionPlanner#add_address_result
@@ -1168,51 +1178,73 @@ class HTTPClient
       @resolved_addresses[hostname][type] = addresses.uniq
     end
 
+    # ConnectionPlanner#handle_empty_https_rr!
     def handle_empty_https_rr!(result)
+      # 問い合わせが成功、かつAliasModeによるリダイレクトを1回以上行っている
       if result.success? && @alias_redirect_count.positive?
+        # フォールバック先のホスト名を記録
         @alias_fallback_hostname = result.hostname
+
+        # まだフォールバック先のホストの名前解決を開始していない場合は開始
         resolve_target_addresses!(result.hostname) unless queried_hostname?(result.hostname)
+        # => ConnectionPlanner#queried_hostname?
+        # => ConnectionPlanner#resolve_target_addresses!
       end
 
-      @name_resolution_status.mark_resolved(HTTPS_TYPE)
+      @name_resolution_status.mark_resolved(HTTPS_TYPE) # => NameResolutionStatus#mark_resolved
     end
 
+    # ConnectionPlanner#resolve_alias!
     def resolve_alias!(alias_record)
       @alias_redirect_count += 1
 
       if @alias_redirect_count <= MAX_ALIAS_REDIRECTS
         @client.resolve_hostname_asynchronously!(HTTPS_TYPE, alias_record.target.to_s)
+        # => HTTPClient#resolve_hostname_asynchronously!
       else
         @name_resolution_status.mark_resolved(HTTPS_TYPE) # HTTPSは解決済みとしてA/AAAAへフォールバック
+        # => NameResolutionStatus#mark_resolved
       end
     end
 
+    # ConnectionPlanner#add_service_plan
     def add_service_plan(hostname, plan)
       if hostname != HOST && hostname != @alias_fallback_hostname
         @connection_plans.delete([hostname, Float::INFINITY])
       end
 
-      service_plan_key = [hostname, plan.rr.priority, plan.rr]
-      resolved = fetch_resolved_addresses(hostname)
+      resolved = fetch_resolved_addresses(hostname) # => ConnectionPlanner#fetch_resolved_addresses
 
+      # @connection_plansにConnectionPlanを登録する
+      service_plan_key = [hostname, plan.rr.priority, plan.rr]
       @connection_plans[service_plan_key] ||= plan
+
       plan = @connection_plans[service_plan_key]
-      plan.discard_address_hints(resolved_types: resolved.keys)
+      # 先にA/AAAA名前解決が完了している場合はアドレスヒントを削除
+      plan.discard_address_hints(resolved_types: resolved.keys) # => ConnectionPlan#discard_address_hints
 
       # HEv3 draft Section 4.2.1: address hints in ServiceMode records SHOULD be
       # treated as positive answers until the real AAAA/A records arrive.
       @name_resolution_status.mark_resolved(AAAA_TYPE) if plan.ipv6_address_hints.any?
       @name_resolution_status.mark_resolved(A_TYPE) if plan.ipv4_address_hints.any?
+      # => NameResolutionStatus#mark_resolved
 
+      # まだhostnameの名前解決を開始していなかった場合は開始
       resolve_target_addresses!(hostname) unless queried_hostname?(hostname)
+      # => ConnectionPlanner#queried_hostname?
+      # => ConnectionPlanner#resolve_target_addresses!
     end
 
+    # ConnectionPlanner#add_alias_fallback_plan
     def add_alias_fallback_plan(hostname)
       @alias_fallback_hostname = hostname
       key = [hostname, Float::INFINITY]
-      @connection_plans[key] ||= build_connection_plan!
+      @connection_plans[key] ||= build_connection_plan! # => ConnectionPlanner#build_connection_plan!
 
+      # まだhostnameの名前解決を開始していなかった場合は開始
       resolve_target_addresses!(hostname) unless queried_hostname?(hostname)
+      # => ConnectionPlanner#queried_hostname?
+      # => ConnectionPlanner#resolve_target_addresses!
     end
 
     # ConnectionPlanner#ipv6_addresses_usable?
@@ -1220,13 +1252,16 @@ class HTTPClient
       @query_record_types.include?(AAAA_TYPE)
     end
 
+    # ConnectionPlanner#queried_hostname?
     def queried_hostname?(hostname)
       @queried_hostnames.include?(hostname)
     end
 
+    # ConnectionPlanner#resolve_target_addresses!
     def resolve_target_addresses!(target_name)
       @client.resolve_hostname_asynchronously!(AAAA_TYPE, target_name) if @query_record_types.include?(AAAA_TYPE)
       @client.resolve_hostname_asynchronously!(A_TYPE, target_name) if @query_record_types.include?(A_TYPE)
+      # => HTTPClient#resolve_hostname_asynchronously!
       @queried_hostnames << target_name
     end
 

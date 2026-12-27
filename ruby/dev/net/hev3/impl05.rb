@@ -1050,10 +1050,11 @@ class HTTPClient
         @connection_plans.delete([hostname, Float::INFINITY])
       end
 
-      service_plan_key = [hostname, plan.rr.priority, plan.rr]
       resolved = fetch_resolved_addresses(hostname)
 
+      service_plan_key = [hostname, plan.rr.priority, plan.rr]
       @connection_plans[service_plan_key] ||= plan
+
       plan = @connection_plans[service_plan_key]
       plan.discard_address_hints(resolved_types: resolved.keys)
 
