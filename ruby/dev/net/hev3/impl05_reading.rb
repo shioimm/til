@@ -145,9 +145,14 @@ class HTTPClient
 
       puts "[DEBUG] #{count}: ends_at #{ends_at || 'nil'}" if DEBUG
 
+      # 待機するべきIOイベントがない
       if @tcp_connecting_sockets.empty? && @tls_handshaking_sockets.empty? && !wait_for_query_results?
+        # => HTTPClient#wait_for_query_results?
         # No delay remains: try the next connection target without waiting for IO.
         next if ends_at.nil?
+        # 未試行の接続候補が存在する
+        # or Resolution Delayが設定されていない
+        # or Connection Attempt Delayが設定されていない
 
         if ends_at == Float::INFINITY
           raise last_error || SocketError.new("no addresses resolved for #{HOST}")
@@ -245,7 +250,7 @@ class HTTPClient
 
       puts "[DEBUG] #{count}: ** Check for hostname resolution finish **" if DEBUG
       puts "[DEBUG] #{count}: hostname_resolved #{hostname_resolved}" if DEBUG
-      if hostname_resolved.any? # WIP
+      if hostname_resolved.any?
         while (result = @network_query_result_channel.get) # => NetworkQueryResultChannel#get
           # result = HTTPClient::NetworkQueryResultChannel::ResolutionResult(:type, :hostname, :records, :error)
 
@@ -272,9 +277,9 @@ class HTTPClient
           end
         end
 
-        @network_query_result_channel.close_if_done
+        @network_query_result_channel.close_if_done # => NetworkQueryResultChannel#close_if_done
 
-        if @connection_planner.connection_target_available?
+        if @connection_planner.connection_target_available? # => ConnectionPlanner#connection_target_available?
           if @connection_planner.resolved?(HTTPS_TYPE) &&
              @connection_planner.resolved?(@connection_planner.preferred_type)
             puts "[DEBUG] #{count}: Ready to start connecting" if DEBUG
@@ -314,12 +319,19 @@ class HTTPClient
 
   private
 
+  # HTTPClient#wait_for_query_results?
   def wait_for_query_results?
+    # PREF64の検出待ち
     if @nat64_discovery.pending? && @network_query_result_channel.waiting_for_last_result?
+      # => NAT64PrefixDiscovery#pending?
+      # => NetworkQueryResultChannel#waiting_for_last_result?
+
       return @connection_planner.needs_nat64_prefix?
+      # => ConnectionPlanner#needs_nat64_prefix? PREF64の検出結果が必要?
     end
 
     @network_query_result_channel.pending?
+    # => NetworkQueryResultChannel#pending? 未回収の問い合わせ結果がある?
   end
 
   # HTTPClient#resolve_nat64_prefix_asynchronously!
@@ -609,10 +621,12 @@ class HTTPClient
       @pending_count += 1
     end
 
+    # NetworkQueryResultChannel#pending?
     def pending?
       @pending_count.positive?
     end
 
+    # NetworkQueryResultChannel#waiting_for_last_result?
     def waiting_for_last_result?
       @pending_count == 1 && @mutex.synchronize { @results.empty? }
     end
@@ -643,6 +657,7 @@ class HTTPClient
       res
     end
 
+    # NetworkQueryResultChannel#close_if_done
     def close_if_done
       return if @notifier.nil?
       close_all if @pending_count.zero?
@@ -677,6 +692,7 @@ class HTTPClient
       @status = :pending
     end
 
+    # NAT64PrefixDiscovery#pending?
     def pending?
       @status == :pending
     end
@@ -995,6 +1011,7 @@ class HTTPClient
       end
     end
 
+    # ConnectionPlanner#needs_nat64_prefix?
     def needs_nat64_prefix?
       !@query_record_types.include?(A_TYPE) || @nat64_retries.any?
     end
