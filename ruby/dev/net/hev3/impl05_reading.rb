@@ -93,7 +93,7 @@ class HTTPClient
 
       if !@resolution_delay_expires_at &&
           !@connection_attempt_delay_expires_at &&
-          (target = @connection_planner.next_connection_target)
+          (target = @connection_planner.next_connection_target) # => ConnectionPlanner#next_connection_target
         @first_connection_attempted = true
         ctx, address, _hostname, port = target
         addrinfo = Addrinfo.tcp(address.to_s, port)
@@ -1028,6 +1028,7 @@ class HTTPClient
       @nat64_retries.clear
     end
 
+    # ConnectionPlanner#next_connection_target
     def next_connection_target
       # 先にIPv4経路を試して失敗 -> NAT64 prefixを取得して再試行できるようになったもの
       # リストと無関係に接続試行することになるけど、
@@ -1038,9 +1039,10 @@ class HTTPClient
         return [ctx, @address_translator.synthesize(address), hostname, port]
       end
 
-      ordered_plans.each do |(hostname, _priority, _https_rr), plan|
+      ordered_plans.each do |(hostname, _priority, _https_rr), plan| # => ConnectionPlanner#ordered_plans
         resolved = fetch_resolved_addresses(hostname) # => ConnectionPlanner#fetch_resolved_addresses
 
+        # WIP
         precedences(plan.last_family).each do |family|
           address = plan.next_endpoint(family, resolved)
 
@@ -1356,16 +1358,18 @@ class HTTPClient
       svcb_alpn_set & SUPPORTED_PROTOCOLS
     end
 
+    # ConnectionPlanner#ordered_plans
     def ordered_plans
-      @connection_plans.sort_by { |key, plan|
-        hostname, priority = key
+      @connection_plans.sort_by { |(hostname, priority, _), plan|
+        # 接続候補を0/1/2に分類
         group =
-          if    plan.rr then 0
-          elsif hostname == @alias_fallback_hostname then 1
-          else  2
+          if    plan.rr then 0 # ServiceMode由来
+          elsif hostname == @alias_fallback_hostname then 1 # AliasModeのフォールバック
+          else  2 # オリジンへのフォールバックなど
           end
 
         @plan_order[key] ||= rand
+        # グループ > 優先度 > 乱数でソート
         [group, priority, @plan_order[key]]
       }
     end
