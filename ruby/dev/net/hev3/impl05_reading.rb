@@ -94,6 +94,7 @@ class HTTPClient
       if !@resolution_delay_expires_at &&
           !@connection_attempt_delay_expires_at &&
           (target = @connection_planner.next_connection_target) # => ConnectionPlanner#next_connection_target
+
         @first_connection_attempted = true
         ctx, address, _hostname, port = target
         addrinfo = Addrinfo.tcp(address.to_s, port)
@@ -876,8 +877,9 @@ class HTTPClient
         end
       end
 
+      # ConnectionPlan#next_endpoint
       def next_endpoint(family, resolved)
-        address = unselected_endpoint(family, resolved)
+        address = unselected_endpoint(family, resolved) # => ConnectionPlan#unselected_endpoint
         return unless address
 
         @selected_endpoints << address
@@ -1042,9 +1044,9 @@ class HTTPClient
       ordered_plans.each do |(hostname, _priority, _https_rr), plan| # => ConnectionPlanner#ordered_plans
         resolved = fetch_resolved_addresses(hostname) # => ConnectionPlanner#fetch_resolved_addresses
 
-        # WIP
-        precedences(plan.last_family).each do |family|
-          address = plan.next_endpoint(family, resolved)
+        precedences(plan.last_family).each do |family| # => ConnectionPlanner#precedences
+          # まだ接続を試行していないエンドポイントを選択
+          address = plan.next_endpoint(family, resolved) # => ConnectionPlan#next_endpoint
 
           next unless address
 
@@ -1135,7 +1137,7 @@ class HTTPClient
       available_plans = result.records.filter_map { |rr| build_connection_plan!(rr) }
       # => ConnectionPlanner#build_connection_plan!
 
-      # 作成したConnectionPlannを優先度でソート
+      # 作成したConnectionPlanを優先度でソート
       sorted_plans = available_plans.sort_by { |plan| plan.rr.priority }
 
       sorted_plans.each do |plan|
@@ -1374,11 +1376,12 @@ class HTTPClient
       }
     end
 
+    # ConnectionPlanner#precedences
     def precedences(last_family)
-      if last_family == Socket::AF_INET6 then PRIORITY_ON_V4
-      elsif last_family == Socket::AF_INET then PRIORITY_ON_V6
-      elsif ipv6_addresses_usable? then PRIORITY_ON_V6
-      else PRIORITY_ON_V4
+      if last_family == Socket::AF_INET6 then PRIORITY_ON_V4 # 前回IPv6を選択した場合
+      elsif last_family == Socket::AF_INET then PRIORITY_ON_V6 # 前回IPv4を選択した場合
+      elsif ipv6_addresses_usable? then PRIORITY_ON_V6 # 初回かつIPv6が利用できる場合
+      else PRIORITY_ON_V4 # 初回かつIPv6が利用できない場合
       end
     end
 

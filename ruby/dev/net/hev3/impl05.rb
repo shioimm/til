@@ -80,6 +80,7 @@ class HTTPClient
       if !@resolution_delay_expires_at &&
           !@connection_attempt_delay_expires_at &&
           (target = @connection_planner.next_connection_target)
+
         @first_connection_attempted = true
         ctx, address, _hostname, port = target
         addrinfo = Addrinfo.tcp(address.to_s, port)
