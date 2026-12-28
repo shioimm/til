@@ -188,7 +188,6 @@ class HTTPClient
       puts "[DEBUG] #{count}: writable_fds #{writable_fds || 'nil'}" if DEBUG
       puts "[DEBUG] #{count}: tcp_connecting_sockets #{@tcp_connecting_sockets}" if DEBUG
 
-      # WIP
       ssl_writable_sockets, tcp_writable_sockets = (writable_fds || []).partition {
         @tls_handshaking_sockets.key?(it)
       }
@@ -236,19 +235,23 @@ class HTTPClient
         @tls_handshaking_sockets.key?(it)
       }
 
-      # WIP
       (ssl_ready_sockets + ssl_writable_sockets).uniq.each do |ssl_socket|
         break if @tls_connected_socket
 
-        if (error = advance_tls_handshake(ssl_socket))
+        if (error = advance_tls_handshake(ssl_socket)) # => HTTPClient#advance_tls_handshake
           last_error = error
           @connection_attempt_delay_expires_at = nil
         end
       end
 
-      if last_error && !@tcp_connected_socket && !@tls_connected_socket &&
-          @tls_handshaking_sockets.empty? && @tcp_connecting_sockets.empty? &&
-          !@connection_planner.connection_target_available? && !@network_query_result_channel.pending?
+      if last_error &&
+          !@tcp_connected_socket &&
+          !@tls_connected_socket &&
+          @tls_handshaking_sockets.empty? &&
+          @tcp_connecting_sockets.empty? &&
+          !@connection_planner.connection_target_available? && # => ConnectionPlanner#connection_target_available?
+          !@network_query_result_channel.pending? # => NetworkQueryResultChannel#pending?
+
         raise last_error
       end
 
@@ -300,12 +303,12 @@ class HTTPClient
       break if @tcp_connected_socket || @tls_connected_socket
     end
 
-    cancel_pending_operations
+    cancel_pending_operations # => HTTPClient#cancel_pending_operations
 
     socket = @tls_connected_socket || @tcp_connected_socket
     request(socket)
   ensure
-    cancel_pending_operations
+    cancel_pending_operations # => HTTPClient#cancel_pending_operations
     close_socket(@tls_connected_socket)
     close_socket(@tcp_connected_socket)
   end
@@ -454,8 +457,9 @@ class HTTPClient
     nil
   end
 
+  # HTTPClient#cancel_pending_operations
   def cancel_pending_operations
-    @connection_planner.discard_nat64_retries
+    @connection_planner.discard_nat64_retries # => ConnectionPlanner#discard_nat64_retries
 
     [@tcp_connecting_sockets, @tls_handshaking_sockets].each do |connections|
       connections.each_key do |socket|
