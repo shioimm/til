@@ -98,10 +98,11 @@ class HTTPClient
         @first_connection_attempted = true
         plan, address = target
         addrinfo = Addrinfo.tcp(address.to_s, plan.port)
-
         socket = Socket.new(addrinfo.afamily, Socket::SOCK_STREAM)
+
         begin
           socket.connect_nonblock(addrinfo)
+
           if @use_ssl
             if (error = nonblocking_connect_with_tls(socket, plan.ctx))
               last_error = error
@@ -1129,8 +1130,8 @@ class HTTPClient
       end
 
       # mandatoryやALPNの条件を満たさないレコードを除外してConnectionPlanを作成
-      available_plans = result.records.filter_map { |rr| build_connection_plan!(rr) }
-      # => ConnectionPlanner#build_connection_plan!
+      available_plans = result.records.filter_map { |rr| build_service_plan(rr) }
+      # => ConnectionPlanner#build_service_plan
 
       # 作成したConnectionPlanを優先度でソート
       sorted_plans = available_plans.sort_by { |plan| plan.rr.priority }
@@ -1257,9 +1258,18 @@ class HTTPClient
     end
 
     # ConnectionPlanner#add_fallback_plan
+    # オリジンのポートを使い、アドレスヒントなしで接続候補を作成する
     def add_fallback_plan(hostname)
       key = [hostname, Float::INFINITY] # HTTPS RR由来の接続候補よりも優先度が低い
-      @connection_plans[key] ||= build_connection_plan! # => ConnectionPlanner#build_connection_plan!
+      @connection_plans[key] ||= ConnectionPlan.new(
+        rr: nil,
+        port: @origin_port,
+        ctx: build_ssl_context,
+        address_translator: @address_translator,
+        ipv6_address_hints: [],
+        ipv4_address_hints: [],
+        ipv4_address_available: @ipv4_address_available,
+      )
     end
 
     # ConnectionPlanner#ipv6_addresses_usable?
@@ -1287,26 +1297,24 @@ class HTTPClient
       ctx
     end
 
-    # ConnectionPlanner#build_connection_plan!
-    def build_connection_plan!(https_rr = nil)
-      if https_rr
-        return if !mandatory_params_supported?(https_rr)
-        # => ConnectionPlanner#mandatory_params_supported? 必須パラメータの検証
-        return if extract_alpn_protocols_from_rr(https_rr).empty?
-        # => ConnectionPlanner#extract_alpn_protocols_from_rr 利用可能なアプリケーションプロトコル一覧を取得
-      end
+    # ConnectionPlanner#build_service_plan
+    def build_service_plan(rr)
+      return unless mandatory_params_supported?(rr)
+      # => ConnectionPlanner#mandatory_params_supported? 必須パラメータの検証
+      return if extract_alpn_protocols_from_rr(rr).empty?
+      # => ConnectionPlanner#extract_alpn_protocols_from_rr 利用可能なアプリケーションプロトコル一覧を取得
 
       # HTTPS RRのSvcParamKey 6 (ipv6hint) からアドレス一覧を取得
-      ipv6_hint_addresses = ipv6_addresses_usable? && https_rr&.params&.[](6)&.addresses || []
+      ipv6_hint_addresses = ipv6_addresses_usable? && rr.params[6]&.addresses || []
       # => ConnectionPlanner#ipv6_addresses_usable?
 
       # HTTPS RRのSvcParamKey 4 (ipv4hint) からアドレス一覧を取得
-      ipv4_hint_addresses = https_rr&.params&.[](4)&.addresses || []
+      ipv4_hint_addresses = rr.params[4]&.addresses || []
 
       # ConnectionPlanを作成
       ConnectionPlan.new(
-        rr: https_rr, # HTTPS RR
-        port: https_rr&.params&.[](3)&.port || @origin_port, # SvcParamKey 3 (port) || オリジンのポート番号
+        rr: rr, # HTTPS RR
+        port: rr.params[3]&.port || @origin_port, # SvcParamKey 3 (port) || オリジンのポート番号
         ctx: build_ssl_context, # => ConnectionPlanner#build_ssl_context 新しいSSLContextを作成
         address_translator: @address_translator, # #<AddressTranslator>
         ipv6_address_hints: ipv6_hint_addresses.uniq, # IPv6ヒント
