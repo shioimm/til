@@ -105,6 +105,7 @@ class HTTPClient
 
           if @use_ssl
             if (error = nonblocking_connect_with_tls(socket, plan.ctx))
+              # => HTTPClient#nonblocking_connect_with_tls
               last_error = error
               next
             end
@@ -204,6 +205,7 @@ class HTTPClient
 
             if @use_ssl
               if (error = nonblocking_connect_with_tls(writable_socket, ctx))
+                # => HTTPClient#nonblocking_connect_with_tls
                 last_error = error
                 @connection_attempt_delay_expires_at = nil
               end
@@ -535,19 +537,21 @@ class HTTPClient
     nil
   end
 
+  # HTTPClient#nonblocking_connect_with_tls
   def nonblocking_connect_with_tls(tcp_socket, ctx)
     ssl_socket = OpenSSL::SSL::SSLSocket.new(tcp_socket, ctx)
     ssl_socket.sync_close = true
     # RFC 9460 Section 9.4: SNI identifies the origin, not the TargetName.
     ssl_socket.hostname = HOST
 
-    advance_tls_handshake(ssl_socket)
+    advance_tls_handshake(ssl_socket) # => HTTPClient#advance_tls_handshake
   rescue OpenSSL::SSL::SSLError, SystemCallError => e
     close_socket(ssl_socket)
     close_socket(tcp_socket)
     e
   end
 
+  # HTTPClient#advance_tls_handshake
   # Return nil on success or IO wait, and the exception on failure.
   def advance_tls_handshake(ssl_socket)
     ssl_socket.connect_nonblock
