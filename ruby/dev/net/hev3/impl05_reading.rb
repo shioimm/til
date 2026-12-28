@@ -96,14 +96,14 @@ class HTTPClient
           (target = @connection_planner.next_connection_target) # => ConnectionPlanner#next_connection_target
 
         @first_connection_attempted = true
-        ctx, address, _hostname, port = target
-        addrinfo = Addrinfo.tcp(address.to_s, port)
+        plan, address = target
+        addrinfo = Addrinfo.tcp(address.to_s, plan.port)
 
         socket = Socket.new(addrinfo.afamily, Socket::SOCK_STREAM)
         begin
           socket.connect_nonblock(addrinfo)
           if @use_ssl
-            if (error = nonblocking_connect_with_tls(socket, ctx))
+            if (error = nonblocking_connect_with_tls(socket, plan.ctx))
               last_error = error
               next
             end
@@ -117,7 +117,7 @@ class HTTPClient
           end
         rescue IO::WaitWritable
           @connection_attempt_delay_expires_at = now + CONNECTION_ATTEMPT_DELAY
-          @tcp_connecting_sockets[socket] = [ctx, addrinfo]
+          @tcp_connecting_sockets[socket] = [plan.ctx, addrinfo]
         rescue SystemCallError => e
           socket.close
           last_error = e
@@ -978,7 +978,7 @@ class HTTPClient
       # NAT64の管理
       @address_translator = AddressTranslator.new # 全ConnectionPlanでPREF64と変換結果を共有する
       @nat64_retries = [] # IPv4の接続試行時にENETUNREACHが発生した場合にNAT64経由で再試行する接続先
-      # [[#<SSLContext>, #<Resolv::IPv4>, ホスト名, ポート番号], ...]
+      # [[#<ConnectionPlan>, #<Resolv::IPv4>], ...]
 
       # AliasModeの管理
       @alias_redirect_count = 0
@@ -1019,7 +1019,7 @@ class HTTPClient
     end
 
     def queue_nat64_retry(target)
-      _, address, _ = target
+      _plan, address = target
       return if @address_translator.synthesis_excluded?(address)
 
       @nat64_retries << target
@@ -1031,14 +1031,15 @@ class HTTPClient
     end
 
     # ConnectionPlanner#next_connection_target
+    # 接続候補があれば [plan, address]、なければ nil を返す
     def next_connection_target
       # 先にIPv4経路を試して失敗 -> NAT64 prefixを取得して再試行できるようになったもの
       # リストと無関係に接続試行することになるけど、
       # NAT64 prefixを非同期で取得する仕様自体が実装判断なので実装上の事情に合わせている
       # (NAT64 prefixを取得済みの場合は即時合成した方がいいかもしれないが検討中...)
       if @address_translator.nat64_prefix && @nat64_retries.any?
-        ctx, address, hostname, port = @nat64_retries.shift
-        return [ctx, @address_translator.synthesize(address), hostname, port]
+        plan, address = @nat64_retries.shift
+        return [plan, @address_translator.synthesize(address)]
       end
 
       ordered_plans.each do |(hostname, _priority, _https_rr), plan| # => ConnectionPlanner#ordered_plans
@@ -1050,7 +1051,7 @@ class HTTPClient
 
           next unless address
 
-          return [plan.ctx, address, hostname, plan.port]
+          return [plan, address]
         end
       end
 
@@ -1091,20 +1092,14 @@ class HTTPClient
     # NAT64経由で再試行する予定の接続先のうち、合成後のIPv6アドレスを既に試行しているエンドポイントを除外する
     def discard_attempted_nat64_retries!
       # @nat64_retries = IPv4でTCP接続試行を行い、即座にENETUNREACHが発生した接続先
-      # [[#<SSLContext>, #<Resolv::IPv4>, ホスト名, ポート番号], ...]
-      return if @nat64_retries.empty?
+      # [[#<ConnectionPlan>, #<Resolv::IPv4>], ...]
+      @nat64_retries.delete_if do |plan, address|
+        synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
+        # => AddressTranslator#synthesize
 
-      @connection_plans.each do |(hostname, _priority, _https_rr), plan|
-        @nat64_retries.delete_if do |ctx, address, host, port|
-          if ctx == plan.ctx && host == hostname && port == plan.port
-            synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
-            # => AddressTranslator#synthesize
-
-            # 合成先のIPv6アドレスを選択済みなら再試行候補から削除する
-            plan.selected_exact_endpoint?(synthesized_address)
-            # => ConnectionPlan#selected_exact_endpoint?
-          end
-        end
+        # 合成先のIPv6アドレスを選択済みなら再試行候補から削除する
+        plan.selected_exact_endpoint?(synthesized_address)
+        # => ConnectionPlan#selected_exact_endpoint?
       end
     end
 
@@ -1362,7 +1357,8 @@ class HTTPClient
 
     # ConnectionPlanner#ordered_plans
     def ordered_plans
-      @connection_plans.sort_by { |(hostname, priority, _), plan|
+      @connection_plans.sort_by { |key, plan|
+        hostname, priority = key
         # 接続候補を0/1/2に分類
         group =
           if    plan.rr then 0 # ServiceMode由来
