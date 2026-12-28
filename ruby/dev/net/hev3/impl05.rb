@@ -1140,16 +1140,15 @@ class HTTPClient
     end
 
     def ordered_plans
-      @connection_plans.sort_by { |key, plan|
-        hostname, priority = key
+      @connection_plans.sort_by { |(hostname, priority, _), plan|
         group =
           if    plan.rr then 0
           elsif hostname == @alias_fallback_hostname then 1
           else  2
           end
 
-        @plan_order[key] ||= rand
-        [group, priority, @plan_order[key]]
+        @plan_order[plan] ||= rand
+        [group, priority, @plan_order[plan]]
       }
     end
 

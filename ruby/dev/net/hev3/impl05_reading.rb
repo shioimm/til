@@ -1357,8 +1357,7 @@ class HTTPClient
 
     # ConnectionPlanner#ordered_plans
     def ordered_plans
-      @connection_plans.sort_by { |key, plan|
-        hostname, priority = key
+      @connection_plans.sort_by { |(hostname, priority, _), plan|
         # 接続候補を0/1/2に分類
         group =
           if    plan.rr then 0 # ServiceMode由来
@@ -1366,9 +1365,9 @@ class HTTPClient
           else  2 # オリジンへのフォールバックなど
           end
 
-        @plan_order[key] ||= rand
+        @plan_order[plan] ||= rand
         # グループ > 優先度 > 乱数でソート
-        [group, priority, @plan_order[key]]
+        [group, priority, @plan_order[plan]]
       }
     end
 
