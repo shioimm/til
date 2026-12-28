@@ -168,7 +168,6 @@ class HTTPClient
         @tcp_connecting_sockets.keys +
         @tls_handshaking_sockets.select { |_, direction| direction == :write }.keys
 
-      # WIP
       readable_fds, writable_fds, _ = IO.select(
         waiting_rfds, waiting_wfds, nil, second_to_timeout(current_clock_time, ends_at),
       )
@@ -181,6 +180,7 @@ class HTTPClient
       puts "[DEBUG] #{count}: writable_fds #{writable_fds || 'nil'}" if DEBUG
       puts "[DEBUG] #{count}: tcp_connecting_sockets #{@tcp_connecting_sockets}" if DEBUG
 
+      # WIP
       ssl_writable_sockets, tcp_writable_sockets = (writable_fds || []).partition {
         @tls_handshaking_sockets.key?(it)
       }
@@ -227,6 +227,7 @@ class HTTPClient
         @tls_handshaking_sockets.key?(it)
       }
 
+      # WIP
       (ssl_ready_sockets + ssl_writable_sockets).uniq.each do |ssl_socket|
         break if @tls_connected_socket
 
@@ -244,22 +245,29 @@ class HTTPClient
 
       puts "[DEBUG] #{count}: ** Check for hostname resolution finish **" if DEBUG
       puts "[DEBUG] #{count}: hostname_resolved #{hostname_resolved}" if DEBUG
-      if hostname_resolved.any?
-        while (result = @network_query_result_channel.get)
+      if hostname_resolved.any? # WIP
+        while (result = @network_query_result_channel.get) # => NetworkQueryResultChannel#get
+          # result = HTTPClient::NetworkQueryResultChannel::ResolutionResult(:type, :hostname, :records, :error)
+
           raise result.error if result.unexpected_error?
 
-          if result.type == NAT64_PREFIX_RESULT
+          if result.type == NAT64_PREFIX_RESULT # PREF64を得られた場合
             prefix = result.success? ? result.records.first : nil
+            # result.records.first = [detect_nat64_prefix!]
 
             if prefix
-              @connection_planner.apply_nat64_prefix!(prefix)
+              # PREF64を取得できた
+              @connection_planner.apply_nat64_prefix!(prefix) # => ConnectionPlanner#apply_nat64_prefix!
             else
-              @connection_planner.discard_nat64_retries
+              # PREF64を特定できなかった
+              @connection_planner.discard_nat64_retries # => ConnectionPlanner#discard_nat64_retries
+              # ConnectionPlannerの@nat64_retriesをクリアする
             end
 
-            @nat64_discovery.complete!(prefix)
-          else
-            @connection_planner.add(result)
+            @nat64_discovery.complete!(prefix) # => NAT64PrefixDiscovery#complete!
+            # PREF64を保存して進捗を:completedにする
+          else # 名前解決の回答を得られた場合
+            @connection_planner.add(result) # ConnectionPlanner#add
             last_error = result.error unless result.success?
           end
         end
@@ -620,6 +628,7 @@ class HTTPClient
       end
     end
 
+    # NetworkQueryResultChannel#get
     def get
       return nil if @results.empty?
 
@@ -678,6 +687,7 @@ class HTTPClient
       extract_prefix!(records) # => NAT64PrefixDiscovery#extract_prefix! PREF64を抽出
     end
 
+    # NAT64PrefixDiscovery#complete!
     def complete!(prefix)
       @prefix = prefix
       @status = :completed
@@ -722,6 +732,7 @@ class HTTPClient
       @resolved_types = Set.new
     end
 
+    # NameResolutionStatus#mark_resolved
     def mark_resolved(type)
       @resolved_types << type
     end
@@ -756,6 +767,7 @@ class HTTPClient
       @desynthesized_addresses.clear
     end
 
+    # AddressTranslator#synthesize
     def synthesize(address)
       @synthesized_addresses[address] ||= begin
         ipv4_int = IPAddr.new_ntoh(address.address).to_i
@@ -837,7 +849,8 @@ class HTTPClient
         end
       end
 
-      def update_address_hints(resolved_types:)
+      # ConnectionPlan#discard_address_hints
+      def discard_address_hints(resolved_types:)
         if resolved_types.include?(AAAA_TYPE)
           @ipv6_address_hints.clear
         end
@@ -875,8 +888,9 @@ class HTTPClient
         # => AddressTranslator#same_endpoint?
       end
 
+      # ConnectionPlan#selected_exact_endpoint?
       # NAT64再試行の重複確認では、合成先のIPv6アドレス自体を選択したか調べる
-      def selected_original_endpoint?(address)
+      def selected_exact_endpoint?(address)
         @selected_endpoints.include?(address)
       end
 
@@ -953,25 +967,31 @@ class HTTPClient
       @alias_fallback_hostname = nil
     end
 
+    # ConnectionPlanner#apply_nat64_prefix
     def apply_nat64_prefix!(prefix)
       return if prefix.nil? || prefix == @address_translator.nat64_prefix
 
+      # AddressTranslator にPREF64を設定
       @address_translator.nat64_prefix = prefix
 
-      discard_attempted_nat64_retries!
+      # NAT64経由で再試行する予定の接続先のうち、合成後のIPv6アドレスを既に試行しているエンドポイントを除外する
+      discard_attempted_nat64_retries! # => ConnectionPlanner#discard_attempted_nat64_retries
 
+      # PREF64の取得によって新たにIPv4アドレスヒントが利用可能になった場合、それを名前解決の進捗に反映させる
       if @connection_plans.each_value.any? { |plan| plan.ipv4_address_hints.any? }
-        @name_resolution_status.mark_resolved(A_TYPE)
+        @name_resolution_status.mark_resolved(A_TYPE) # => NameResolutionStatus#mark_resolved
       end
 
       resolve_ipv4_addresses! unless @query_record_types.include?(A_TYPE)
+      # => ConnectionPlanner#resolve_ipv4_addresses!
     end
 
+    # ConnectionPlanner#add
     def add(result)
       if result.type == HTTPS_TYPE
-        add_https_result(result)
+        add_https_result(result) # => ConnectionPlanner#add_https_result
       else
-        add_address_result(result)
+        add_address_result(result) # => ConnectionPlanner#add_address_result
       end
     end
 
@@ -986,6 +1006,7 @@ class HTTPClient
       @nat64_retries << target
     end
 
+    # ConnectionPlanner#discard_nat64_retries
     def discard_nat64_retries
       @nat64_retries.clear
     end
@@ -1001,7 +1022,7 @@ class HTTPClient
       end
 
       ordered_plans.each do |(hostname, _priority, _https_rr), plan|
-        resolved = fetch_addresses(hostname) # => ConnectionPlanner#fetch_addresses
+        resolved = fetch_resolved_addresses(hostname) # => ConnectionPlanner#fetch_resolved_addresses
 
         precedences(plan.last_family).each do |family|
           address = plan.next_endpoint(family, resolved)
@@ -1031,7 +1052,7 @@ class HTTPClient
       # 未選択の接続候補をもつConnectionPlanがある?
       @connection_plans.any? { |(hostname, _priority, _https_rr), plan|
         # ホスト名に対応する名前解決結果を取得
-        resolved = fetch_addresses(hostname) # => ConnectionPlanner#fetch_addresses
+        resolved = fetch_resolved_addresses(hostname) # => ConnectionPlanner#fetch_resolved_addresses
         # resolved はレコード種別ごとに名前解決で取得したアドレスの配列
         # { AAAA_TYPE => [#<Resolv::IPv6>, ...], A_TYPE => [#<Resolv::IPv4>, ...] }
 
@@ -1044,31 +1065,42 @@ class HTTPClient
 
     private
 
+    # ConnectionPlanner#discard_attempted_nat64_retries!
     # Skip a retry only if this plan already selected the synthesized IPv6 address.
+    # NAT64経由で再試行する予定の接続先のうち、合成後のIPv6アドレスを既に試行しているエンドポイントを除外する
     def discard_attempted_nat64_retries!
+      # @nat64_retries = IPv4でTCP接続試行を行い、即座にENETUNREACHが発生した接続先
+      # [[#<SSLContext>, #<Resolv::IPv4>, ホスト名, ポート番号], ...]
       return if @nat64_retries.empty?
 
       @connection_plans.each do |(hostname, _priority, _https_rr), plan|
         @nat64_retries.delete_if do |ctx, address, host, port|
-          next false unless ctx == plan.ctx && host == hostname && port == plan.port
+          if ctx == plan.ctx && host == hostname && port == plan.port
+            synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
+            # => AddressTranslator#synthesize
 
-          synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
-          plan.selected_original_endpoint?(synthesized_address)
+            # 合成先のIPv6アドレスを選択済みなら再試行候補から削除する
+            plan.selected_exact_endpoint?(synthesized_address)
+            # => ConnectionPlan#selected_exact_endpoint?
+          end
         end
       end
     end
 
+    # ConnectionPlanner#resolve_ipv4_addresses!
     def resolve_ipv4_addresses!
       @query_record_types << A_TYPE
 
       @queried_hostnames.each do |hostname|
         @client.resolve_hostname_asynchronously!(A_TYPE, hostname)
+        # => HTTPClient#resolve_hostname_asynchronously!
       end
     end
 
+    # ConnectionPlanner#add_https_result
     def add_https_result(result)
-      if result.records.empty?
-        handle_empty_https_rr!(result)
+      if result.records.empty? # HTTPS RRの問い合わせ結果が空だった場合
+        handle_empty_https_rr!(result) # => ConnectionPlanner#handle_empty_https_rr!
         return
       end
 
@@ -1076,115 +1108,159 @@ class HTTPClient
       # all ServiceMode records in the same set MUST be ignored.
       # Section 2.4.2: if multiple AliasMode records are present, pick one at random.
       if (alias_record = result.records.select(&:alias_mode?).sample)
-        resolve_alias!(alias_record)
+        resolve_alias!(alias_record) # => ConnectionPlanner#resolve_alias!
         return
       end
 
+      # mandatoryやALPNの条件を満たさないレコードを除外してConnectionPlanを作成
       available_plans = result.records.filter_map { |rr| build_connection_plan!(rr) }
+      # => ConnectionPlanner#build_connection_plan!
+
+      # 作成したConnectionPlannを優先度でソート
       sorted_plans = available_plans.sort_by { |plan| plan.rr.priority }
 
       sorted_plans.each do |plan|
         target_name = plan.rr.target.to_s
+        # TargetNameが`.`の場合は問い合わせ対象のホスト名を使用する
         hostname = target_name.empty? ? result.hostname : target_name
-        add_service_plan(hostname, plan)
+
+        # @connection_plansにConnectionPlanを登録
+        add_service_plan(hostname, plan) # => ConnectionPlanner#add_service_plan
       end
 
+      # AliasModeを辿った先でServiceModeのHTTPS RRを取得した場合も
+      # AliasModeのリダイレクト先に対するフォールバック用の接続候補を用意する
       if result.success? && @alias_redirect_count.positive?
-        add_alias_fallback_plan(result.hostname)
+        @alias_fallback_hostname = result.hostname
+        add_fallback_plan(result.hostname) # => ConnectionPlanner#add_fallback_plan
+
+        # フォールバック先のアドレスをまだ問い合わせていなければ開始する
+        resolve_target_addresses!(result.hostname) unless queried_hostname?(result.hostname)
+        # => ConnectionPlanner#queried_hostname?
+        # => ConnectionPlanner#resolve_target_addresses!
       end
 
-      @name_resolution_status.mark_resolved(result.type)
+      @name_resolution_status.mark_resolved(result.type) # => NameResolutionStatus#mark_resolved
     end
 
+    # ConnectionPlanner#add_address_result
     def add_address_result(result)
       if result.success?
-        addresses = result.records.map(&:address)
+        addresses = result.records.map(&:address) # アドレスを取得
 
+        # @connection_plans = { [ホスト名, 優先度, #<Resolv::DNS::Resource::IN::HTTPS>] => #<ConnectionPlan>, ... }
         @connection_plans.each do |(hostname, _priority, _https_rr), plan|
-          next unless hostname == result.hostname
+          next if hostname != result.hostname
 
-          plan.update_address_hints(resolved_types: [result.type])
+          # アドレスヒントは不要になるので破棄
+          plan.discard_address_hints(resolved_types: [result.type]) # => ConnectionPlan#discard_address_hints
         end
 
-        update(result.hostname, result.type, addresses)
+        # 名前解決結果を保存
+        store_resolved_addresses(result.hostname, result.type, addresses)
+        # => ConnectionPlanner#store_resolved_addresses
 
-        if result.hostname == HOST || @connection_plans.keys.none? { |(hostname, _priority)| hostname == result.hostname }
-          key = [result.hostname, Float::INFINITY]
-          @connection_plans[key] ||= build_connection_plan!
+        # HTTPS RRの設定を使用しないConnectionPlanを作成する
+        if result.hostname == HOST || @connection_plans.keys.none? { |(hostname, _)| hostname == result.hostname }
+          # ホスト名がオリジン (フォールバック用の接続候補)
+          # もしくは名前解決したホスト名に対応するConnectionPlanが1つも存在しない
+
+          add_fallback_plan(result.hostname) # => ConnectionPlanner#add_fallback_plan
         end
       end
 
-      @name_resolution_status.mark_resolved(result.type)
+      @name_resolution_status.mark_resolved(result.type) # => NameResolutionStatus#mark_resolved
     end
 
-    # ConnectionPlanner#fetch_addresses
-    def fetch_addresses(hostname)
+    # ConnectionPlanner#fetch_resolved_addresses
+    def fetch_resolved_addresses(hostname)
       @resolved_addresses.fetch(hostname, {})
     end
 
-    def update(hostname, type, addresses)
+    # ConnectionPlanner#store_resolved_addresses
+    def store_resolved_addresses(hostname, type, addresses)
       @resolved_addresses[hostname] ||= {}
       @resolved_addresses[hostname][type] = addresses.uniq
     end
 
+    # ConnectionPlanner#handle_empty_https_rr!
     def handle_empty_https_rr!(result)
+      # 問い合わせが成功、かつAliasModeによるリダイレクトを1回以上行っている
       if result.success? && @alias_redirect_count.positive?
+        # フォールバック先のホスト名を記録
         @alias_fallback_hostname = result.hostname
+
+        # まだフォールバック先のホストの名前解決を開始していない場合は開始
         resolve_target_addresses!(result.hostname) unless queried_hostname?(result.hostname)
+        # => ConnectionPlanner#queried_hostname?
+        # => ConnectionPlanner#resolve_target_addresses!
       end
 
-      @name_resolution_status.mark_resolved(HTTPS_TYPE)
+      @name_resolution_status.mark_resolved(HTTPS_TYPE) # => NameResolutionStatus#mark_resolved
     end
 
+    # ConnectionPlanner#resolve_alias!
     def resolve_alias!(alias_record)
       @alias_redirect_count += 1
 
       if @alias_redirect_count <= MAX_ALIAS_REDIRECTS
         @client.resolve_hostname_asynchronously!(HTTPS_TYPE, alias_record.target.to_s)
+        # => HTTPClient#resolve_hostname_asynchronously!
       else
         @name_resolution_status.mark_resolved(HTTPS_TYPE) # HTTPSは解決済みとしてA/AAAAへフォールバック
+        # => NameResolutionStatus#mark_resolved
       end
     end
 
+    # ConnectionPlanner#add_service_plan
     def add_service_plan(hostname, plan)
       if hostname != HOST && hostname != @alias_fallback_hostname
         @connection_plans.delete([hostname, Float::INFINITY])
       end
 
-      service_plan_key = [hostname, plan.rr.priority, plan.rr]
-      resolved = fetch_addresses(hostname)
+      resolved = fetch_resolved_addresses(hostname) # => ConnectionPlanner#fetch_resolved_addresses
 
+      # @connection_plansにConnectionPlanを登録する
+      service_plan_key = [hostname, plan.rr.priority, plan.rr]
       @connection_plans[service_plan_key] ||= plan
+
       plan = @connection_plans[service_plan_key]
-      plan.update_address_hints(resolved_types: resolved.keys)
+      # 先にA/AAAA名前解決が完了している場合はアドレスヒントを削除
+      plan.discard_address_hints(resolved_types: resolved.keys) # => ConnectionPlan#discard_address_hints
 
       # HEv3 draft Section 4.2.1: address hints in ServiceMode records SHOULD be
       # treated as positive answers until the real AAAA/A records arrive.
       @name_resolution_status.mark_resolved(AAAA_TYPE) if plan.ipv6_address_hints.any?
       @name_resolution_status.mark_resolved(A_TYPE) if plan.ipv4_address_hints.any?
+      # => NameResolutionStatus#mark_resolved
 
+      # まだhostnameの名前解決を開始していなかった場合は開始
       resolve_target_addresses!(hostname) unless queried_hostname?(hostname)
+      # => ConnectionPlanner#queried_hostname?
+      # => ConnectionPlanner#resolve_target_addresses!
     end
 
-    def add_alias_fallback_plan(hostname)
-      @alias_fallback_hostname = hostname
-      key = [hostname, Float::INFINITY]
-      @connection_plans[key] ||= build_connection_plan!
-
-      resolve_target_addresses!(hostname) unless queried_hostname?(hostname)
+    # ConnectionPlanner#add_fallback_plan
+    def add_fallback_plan(hostname)
+      key = [hostname, Float::INFINITY] # HTTPS RR由来の接続候補よりも優先度が低い
+      @connection_plans[key] ||= build_connection_plan! # => ConnectionPlanner#build_connection_plan!
     end
 
+    # ConnectionPlanner#ipv6_addresses_usable?
     def ipv6_addresses_usable?
       @query_record_types.include?(AAAA_TYPE)
     end
 
+    # ConnectionPlanner#queried_hostname?
     def queried_hostname?(hostname)
       @queried_hostnames.include?(hostname)
     end
 
+    # ConnectionPlanner#resolve_target_addresses!
     def resolve_target_addresses!(target_name)
       @client.resolve_hostname_asynchronously!(AAAA_TYPE, target_name) if @query_record_types.include?(AAAA_TYPE)
       @client.resolve_hostname_asynchronously!(A_TYPE, target_name) if @query_record_types.include?(A_TYPE)
+      # => HTTPClient#resolve_hostname_asynchronously!
       @queried_hostnames << target_name
     end
 
@@ -1195,25 +1271,61 @@ class HTTPClient
       ctx
     end
 
-    def mandatory_params_supported?(rr)
-      mandatory = rr.params[0]
-      return true unless mandatory
+    # ConnectionPlanner#build_connection_plan!
+    def build_connection_plan!(https_rr = nil)
+      if https_rr
+        return if !mandatory_params_supported?(https_rr)
+        # => ConnectionPlanner#mandatory_params_supported? 必須パラメータの検証
+        return if extract_alpn_protocols_from_rr(https_rr).empty?
+        # => ConnectionPlanner#extract_alpn_protocols_from_rr 利用可能なアプリケーションプロトコル一覧を取得
+      end
 
-      keys = mandatory.keys
-      return false if keys.empty?
-      return false if keys.include?(0)
-      return false unless keys == keys.sort.uniq
+      # HTTPS RRのSvcParamKey 6 (ipv6hint) からアドレス一覧を取得
+      ipv6_hint_addresses = ipv6_addresses_usable? && https_rr&.params&.[](6)&.addresses || []
+      # => ConnectionPlanner#ipv6_addresses_usable?
 
-      keys.all? { SUPPORTED_SVC_PARAM_KEYS.include?(it) && !rr.params[it].nil? }
+      # HTTPS RRのSvcParamKey 4 (ipv4hint) からアドレス一覧を取得
+      ipv4_hint_addresses = https_rr&.params&.[](4)&.addresses || []
+
+      # ConnectionPlanを作成
+      ConnectionPlan.new(
+        rr: https_rr, # HTTPS RR
+        port: https_rr&.params&.[](3)&.port || @origin_port, # SvcParamKey 3 (port) || オリジンのポート番号
+        ctx: build_ssl_context, # => ConnectionPlanner#build_ssl_context 新しいSSLContextを作成
+        address_translator: @address_translator, # #<AddressTranslator>
+        ipv6_address_hints: ipv6_hint_addresses.uniq, # IPv6ヒント
+        ipv4_address_hints: ipv4_hint_addresses.uniq, # IPv4ヒント
+        ipv4_address_available: @ipv4_address_available, # HTTPClient#ipv4_address_available?の結果
+      )
     end
 
+    # ConnectionPlanner#mandatory_params_supported?
+    def mandatory_params_supported?(rr)
+      mandatory = rr.params[0] # 必須パラメータを取得
+      return true unless mandatory
+
+      keys = mandatory.keys # 必須パラメータのキーを取得
+      return false if keys.empty?
+      return false if keys.include?(0) # 0 = mandatory
+      return false unless keys == keys.sort.uniq # 昇順でない、または重複がある
+
+      # すべての必須パラメータをサポートし、実際に存在する
+      keys.all? { SUPPORTED_SVC_PARAM_KEYS.include?(it) && !rr.params[it].nil? }
+      # ConnectionPlanner::SUPPORTED_SVC_PARAM_KEYS
+      # [0, 1, 2, 3, 4, 6] (mandatory, alpn, no-default-alpn, port, ipv4hint, ipv6hint)
+    end
+
+    # ConnectionPlanner#extract_alpn_protocols_from_rr
     def extract_alpn_protocols_from_rr(rr)
+      # ALPN関連のパラメータを取得
       alpn_param = rr.params[1]&.protocol_ids
       no_default_alpn = rr.params[2]
 
+      # 不正な指定を除外
       return [] if no_default_alpn && alpn_param.nil?
       return [] if alpn_param&.empty?
 
+      # HTTPSレコードから利用可能なプロトコルの一覧を組み立てる
       svcb_alpn_set =
         if alpn_param.nil?
           DEFAULT_ALPN
@@ -1223,27 +1335,8 @@ class HTTPClient
           (alpn_param + DEFAULT_ALPN).uniq
         end
 
+      # クライアントがサポートするプロトコルに絞り込む
       svcb_alpn_set & SUPPORTED_PROTOCOLS
-    end
-
-    def build_connection_plan!(https_rr = nil)
-      if https_rr
-        return if !mandatory_params_supported?(https_rr)
-        return if extract_alpn_protocols_from_rr(https_rr).empty?
-      end
-
-      ipv6_hint_addresses = ipv6_addresses_usable? && https_rr&.params&.[](6)&.addresses || []
-      ipv4_hint_addresses = https_rr&.params&.[](4)&.addresses || []
-
-      ConnectionPlan.new(
-        rr: https_rr,
-        port: https_rr&.params&.[](3)&.port || @origin_port,
-        ctx: build_ssl_context,
-        address_translator: @address_translator,
-        ipv6_address_hints: ipv6_hint_addresses.uniq,
-        ipv4_address_hints: ipv4_hint_addresses.uniq,
-        ipv4_address_available: @ipv4_address_available,
-      )
     end
 
     def ordered_plans

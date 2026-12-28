@@ -772,7 +772,7 @@ class HTTPClient
         end
       end
 
-      def update_address_hints(resolved_types:)
+      def discard_address_hints(resolved_types:)
         if resolved_types.include?(AAAA_TYPE)
           @ipv6_address_hints.clear
         end
@@ -807,7 +807,7 @@ class HTTPClient
         @selected_endpoints.any? { @address_translator.same_endpoint?(it, address) }
       end
 
-      def selected_original_endpoint?(address)
+      def selected_exact_endpoint?(address)
         @selected_endpoints.include?(address)
       end
 
@@ -912,7 +912,7 @@ class HTTPClient
       end
 
       ordered_plans.each do |(hostname, _priority, _https_rr), plan|
-        resolved = fetch_addresses(hostname)
+        resolved = fetch_resolved_addresses(hostname)
         precedences(plan.last_family).each do |family|
           address = plan.next_endpoint(family, resolved)
 
@@ -937,7 +937,7 @@ class HTTPClient
       return true if @address_translator.nat64_prefix && @nat64_retries.any?
 
       @connection_plans.any? { |(hostname, _priority, _https_rr), plan|
-        resolved = fetch_addresses(hostname)
+        resolved = fetch_resolved_addresses(hostname)
         [Socket::AF_INET6, Socket::AF_INET].any? { |family| plan.endpoint_available?(family, resolved) }
       }
     end
@@ -950,10 +950,10 @@ class HTTPClient
 
       @connection_plans.each do |(hostname, _priority, _https_rr), plan|
         @nat64_retries.delete_if do |ctx, address, host, port|
-          next false unless ctx == plan.ctx && host == hostname && port == plan.port
-
-          synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
-          plan.selected_original_endpoint?(synthesized_address)
+          if ctx == plan.ctx && host == hostname && port == plan.port
+            synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
+            plan.selected_exact_endpoint?(synthesized_address)
+          end
         end
       end
     end
@@ -990,7 +990,9 @@ class HTTPClient
       end
 
       if result.success? && @alias_redirect_count.positive?
-        add_alias_fallback_plan(result.hostname)
+        @alias_fallback_hostname = result.hostname
+        add_fallback_plan(result.hostname)
+        resolve_target_addresses!(result.hostname) unless queried_hostname?(result.hostname)
       end
 
       @name_resolution_status.mark_resolved(result.type)
@@ -1001,27 +1003,26 @@ class HTTPClient
         addresses = result.records.map(&:address)
 
         @connection_plans.each do |(hostname, _priority, _https_rr), plan|
-          next unless hostname == result.hostname
+          next if hostname != result.hostname
 
-          plan.update_address_hints(resolved_types: [result.type])
+          plan.discard_address_hints(resolved_types: [result.type])
         end
 
-        update(result.hostname, result.type, addresses)
+        store_resolved_addresses(result.hostname, result.type, addresses)
 
-        if result.hostname == HOST || @connection_plans.keys.none? { |(hostname, _priority)| hostname == result.hostname }
-          key = [result.hostname, Float::INFINITY]
-          @connection_plans[key] ||= build_connection_plan!
+        if result.hostname == HOST || @connection_plans.keys.none? { |(hostname, _)| hostname == result.hostname }
+          add_fallback_plan(result.hostname)
         end
       end
 
       @name_resolution_status.mark_resolved(result.type)
     end
 
-    def fetch_addresses(hostname)
+    def fetch_resolved_addresses(hostname)
       @resolved_addresses.fetch(hostname, {})
     end
 
-    def update(hostname, type, addresses)
+    def store_resolved_addresses(hostname, type, addresses)
       @resolved_addresses[hostname] ||= {}
       @resolved_addresses[hostname][type] = addresses.uniq
     end
@@ -1050,12 +1051,13 @@ class HTTPClient
         @connection_plans.delete([hostname, Float::INFINITY])
       end
 
-      service_plan_key = [hostname, plan.rr.priority, plan.rr]
-      resolved = fetch_addresses(hostname)
+      resolved = fetch_resolved_addresses(hostname)
 
+      service_plan_key = [hostname, plan.rr.priority, plan.rr]
       @connection_plans[service_plan_key] ||= plan
+
       plan = @connection_plans[service_plan_key]
-      plan.update_address_hints(resolved_types: resolved.keys)
+      plan.discard_address_hints(resolved_types: resolved.keys)
 
       # HEv3 draft Section 4.2.1: address hints in ServiceMode records SHOULD be
       # treated as positive answers until the real AAAA/A records arrive.
@@ -1065,12 +1067,9 @@ class HTTPClient
       resolve_target_addresses!(hostname) unless queried_hostname?(hostname)
     end
 
-    def add_alias_fallback_plan(hostname)
-      @alias_fallback_hostname = hostname
+    def add_fallback_plan(hostname)
       key = [hostname, Float::INFINITY]
       @connection_plans[key] ||= build_connection_plan!
-
-      resolve_target_addresses!(hostname) unless queried_hostname?(hostname)
     end
 
     def ipv6_addresses_usable?
@@ -1092,6 +1091,26 @@ class HTTPClient
       ctx.set_params
       ctx.alpn_protocols = SUPPORTED_PROTOCOLS
       ctx
+    end
+
+    def build_connection_plan!(https_rr = nil)
+      if https_rr
+        return if !mandatory_params_supported?(https_rr)
+        return if extract_alpn_protocols_from_rr(https_rr).empty?
+      end
+
+      ipv6_hint_addresses = ipv6_addresses_usable? && https_rr&.params&.[](6)&.addresses || []
+      ipv4_hint_addresses = https_rr&.params&.[](4)&.addresses || []
+
+      ConnectionPlan.new(
+        rr: https_rr,
+        port: https_rr&.params&.[](3)&.port || @origin_port,
+        ctx: build_ssl_context,
+        address_translator: @address_translator,
+        ipv6_address_hints: ipv6_hint_addresses.uniq,
+        ipv4_address_hints: ipv4_hint_addresses.uniq,
+        ipv4_address_available: @ipv4_address_available,
+      )
     end
 
     def mandatory_params_supported?(rr)
@@ -1123,26 +1142,6 @@ class HTTPClient
         end
 
       svcb_alpn_set & SUPPORTED_PROTOCOLS
-    end
-
-    def build_connection_plan!(https_rr = nil)
-      if https_rr
-        return if !mandatory_params_supported?(https_rr)
-        return if extract_alpn_protocols_from_rr(https_rr).empty?
-      end
-
-      ipv6_hint_addresses = ipv6_addresses_usable? && https_rr&.params&.[](6)&.addresses || []
-      ipv4_hint_addresses = https_rr&.params&.[](4)&.addresses || []
-
-      ConnectionPlan.new(
-        rr: https_rr,
-        port: https_rr&.params&.[](3)&.port || @origin_port,
-        ctx: build_ssl_context,
-        address_translator: @address_translator,
-        ipv6_address_hints: ipv6_hint_addresses.uniq,
-        ipv4_address_hints: ipv4_hint_addresses.uniq,
-        ipv4_address_available: @ipv4_address_available,
-      )
     end
 
     def ordered_plans
