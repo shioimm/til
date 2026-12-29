@@ -48,6 +48,85 @@ class HTTPClient
     end
   end
 
+  class NetworkQueryResultChannel
+    HOSTNAME_RESOLUTION_QUEUE_UPDATED = 1
+
+    ResolutionResult = Data.define(:type, :hostname, :records, :error) do
+      def success?
+        error.nil?
+      end
+
+      def unexpected_error?
+        case error
+        when nil,
+             Resolv::ResolvError,
+             Resolv::ResolvTimeout,
+             SocketError,
+             Errno::ECONNREFUSED,
+             Errno::ECONNRESET,
+             Errno::ENETUNREACH,
+             Errno::EHOSTUNREACH,
+             Errno::ETIMEDOUT
+          false
+        else
+          true
+        end
+      end
+    end
+
+    attr_reader :notifier
+
+    def initialize
+      @pending_counts = {
+        HTTPClient::AAAA_TYPE => 0,
+        HTTPClient::A_TYPE => 0,
+        HTTPClient::HTTPS_TYPE => 0,
+        HTTPClient::NAT64_PREFIX_RESULT => 0,
+      }
+      @rpipe, @wpipe = IO.pipe
+      @results = []
+      @mutex = Mutex.new
+      @notifier = [@rpipe]
+    end
+
+    def expect_result(type)
+      @pending_counts[type] += 1
+    end
+
+    def pending?
+      @pending_counts.any? { |_, count| count.positive? }
+    end
+
+    def hostname_resolution_pending?
+      @pending_counts.any? { |type, count| type != HTTPClient::NAT64_PREFIX_RESULT && count.positive? }
+    end
+
+    def add(type, hostname, records: [], error: nil)
+      result = ResolutionResult.new(type:, hostname:, records:, error:)
+      @mutex.synchronize do
+        @results << result
+        @wpipe.putc(HOSTNAME_RESOLUTION_QUEUE_UPDATED) if @results.size == 1
+      end
+    end
+
+    def get
+      @mutex.synchronize do
+        result = @results.shift
+        return unless result
+
+        @rpipe.getbyte if @results.empty?
+        @pending_counts[result.type] -= 1
+        result
+      end
+    end
+
+    def close_all
+      @rpipe.close
+      @notifier = nil
+      @wpipe.close
+    end
+  end
+
   class NAT64PrefixDiscovery
     WELL_KNOWN_HOSTNAME = "ipv4only.arpa"
 
