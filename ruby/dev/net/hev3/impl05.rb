@@ -80,15 +80,17 @@ class HTTPClient
       if !@resolution_delay_expires_at &&
           !@connection_attempt_delay_expires_at &&
           (target = @connection_planner.next_connection_target)
-        @first_connection_attempted = true
-        ctx, address, _hostname, port = target
-        addrinfo = Addrinfo.tcp(address.to_s, port)
 
+        @first_connection_attempted = true
+        plan, address = target
+        addrinfo = Addrinfo.tcp(address.to_s, plan.port)
         socket = Socket.new(addrinfo.afamily, Socket::SOCK_STREAM)
+
         begin
           socket.connect_nonblock(addrinfo)
+
           if @use_ssl
-            if (error = nonblocking_connect_with_tls(socket, ctx))
+            if (error = nonblocking_connect_with_tls(socket, plan.ctx))
               last_error = error
               next
             end
@@ -102,7 +104,7 @@ class HTTPClient
           end
         rescue IO::WaitWritable
           @connection_attempt_delay_expires_at = now + CONNECTION_ATTEMPT_DELAY
-          @tcp_connecting_sockets[socket] = [ctx, addrinfo]
+          @tcp_connecting_sockets[socket] = [plan.ctx, addrinfo]
         rescue SystemCallError => e
           socket.close
           last_error = e
@@ -891,7 +893,7 @@ class HTTPClient
     end
 
     def queue_nat64_retry(target)
-      _, address, _ = target
+      _plan, address = target
       return if @address_translator.synthesis_excluded?(address)
 
       @nat64_retries << target
@@ -907,8 +909,8 @@ class HTTPClient
       # NAT64 prefixを非同期で取得する仕様自体が実装判断なので実装上の事情に合わせている
       # (NAT64 prefixを取得済みの場合は即時合成した方がいいかもしれないが検討中...)
       if @address_translator.nat64_prefix && @nat64_retries.any?
-        ctx, address, hostname, port = @nat64_retries.shift
-        return [ctx, @address_translator.synthesize(address), hostname, port]
+        plan, address = @nat64_retries.shift
+        return [plan, @address_translator.synthesize(address)]
       end
 
       ordered_plans.each do |(hostname, _priority, _https_rr), plan|
@@ -918,7 +920,7 @@ class HTTPClient
 
           next unless address
 
-          return [plan.ctx, address, hostname, plan.port]
+          return [plan, address]
         end
       end
 
@@ -946,15 +948,9 @@ class HTTPClient
 
     # Skip a retry only if this plan already selected the synthesized IPv6 address.
     def discard_attempted_nat64_retries!
-      return if @nat64_retries.empty?
-
-      @connection_plans.each do |(hostname, _priority, _https_rr), plan|
-        @nat64_retries.delete_if do |ctx, address, host, port|
-          if ctx == plan.ctx && host == hostname && port == plan.port
-            synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
-            plan.selected_exact_endpoint?(synthesized_address)
-          end
-        end
+      @nat64_retries.delete_if do |plan, address|
+        synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
+        plan.selected_exact_endpoint?(synthesized_address)
       end
     end
 
@@ -980,7 +976,7 @@ class HTTPClient
         return
       end
 
-      available_plans = result.records.filter_map { |rr| build_connection_plan!(rr) }
+      available_plans = result.records.filter_map { |rr| build_service_plan(rr) }
       sorted_plans = available_plans.sort_by { |plan| plan.rr.priority }
 
       sorted_plans.each do |plan|
@@ -1069,7 +1065,15 @@ class HTTPClient
 
     def add_fallback_plan(hostname)
       key = [hostname, Float::INFINITY]
-      @connection_plans[key] ||= build_connection_plan!
+      @connection_plans[key] ||= ConnectionPlan.new(
+        rr: nil,
+        port: @origin_port,
+        ctx: build_ssl_context,
+        address_translator: @address_translator,
+        ipv6_address_hints: [],
+        ipv4_address_hints: [],
+        ipv4_address_available: @ipv4_address_available,
+      )
     end
 
     def ipv6_addresses_usable?
@@ -1093,18 +1097,16 @@ class HTTPClient
       ctx
     end
 
-    def build_connection_plan!(https_rr = nil)
-      if https_rr
-        return if !mandatory_params_supported?(https_rr)
-        return if extract_alpn_protocols_from_rr(https_rr).empty?
-      end
+    def build_service_plan(rr)
+      return unless mandatory_params_supported?(rr)
+      return if extract_alpn_protocols_from_rr(rr).empty?
 
-      ipv6_hint_addresses = ipv6_addresses_usable? && https_rr&.params&.[](6)&.addresses || []
-      ipv4_hint_addresses = https_rr&.params&.[](4)&.addresses || []
+      ipv6_hint_addresses = ipv6_addresses_usable? && rr.params[6]&.addresses || []
+      ipv4_hint_addresses = rr.params[4]&.addresses || []
 
       ConnectionPlan.new(
-        rr: https_rr,
-        port: https_rr&.params&.[](3)&.port || @origin_port,
+        rr: rr,
+        port: rr.params[3]&.port || @origin_port,
         ctx: build_ssl_context,
         address_translator: @address_translator,
         ipv6_address_hints: ipv6_hint_addresses.uniq,
@@ -1145,16 +1147,15 @@ class HTTPClient
     end
 
     def ordered_plans
-      @connection_plans.sort_by { |key, plan|
-        hostname, priority = key
+      @connection_plans.sort_by { |(hostname, priority, _), plan|
         group =
           if    plan.rr then 0
           elsif hostname == @alias_fallback_hostname then 1
           else  2
           end
 
-        @plan_order[key] ||= rand
-        [group, priority, @plan_order[key]]
+        @plan_order[plan] ||= rand
+        [group, priority, @plan_order[plan]]
       }
     end
 

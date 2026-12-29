@@ -93,16 +93,19 @@ class HTTPClient
 
       if !@resolution_delay_expires_at &&
           !@connection_attempt_delay_expires_at &&
-          (target = @connection_planner.next_connection_target)
-        @first_connection_attempted = true
-        ctx, address, _hostname, port = target
-        addrinfo = Addrinfo.tcp(address.to_s, port)
+          (target = @connection_planner.next_connection_target) # => ConnectionPlanner#next_connection_target
 
+        @first_connection_attempted = true
+        plan, address = target
+        addrinfo = Addrinfo.tcp(address.to_s, plan.port)
         socket = Socket.new(addrinfo.afamily, Socket::SOCK_STREAM)
+
         begin
           socket.connect_nonblock(addrinfo)
+
           if @use_ssl
-            if (error = nonblocking_connect_with_tls(socket, ctx))
+            if (error = nonblocking_connect_with_tls(socket, plan.ctx))
+              # => HTTPClient#nonblocking_connect_with_tls
               last_error = error
               next
             end
@@ -116,7 +119,7 @@ class HTTPClient
           end
         rescue IO::WaitWritable
           @connection_attempt_delay_expires_at = now + CONNECTION_ATTEMPT_DELAY
-          @tcp_connecting_sockets[socket] = [ctx, addrinfo]
+          @tcp_connecting_sockets[socket] = [plan.ctx, addrinfo]
         rescue SystemCallError => e
           socket.close
           last_error = e
@@ -145,9 +148,14 @@ class HTTPClient
 
       puts "[DEBUG] #{count}: ends_at #{ends_at || 'nil'}" if DEBUG
 
+      # 待機するべきIOイベントがない
       if @tcp_connecting_sockets.empty? && @tls_handshaking_sockets.empty? && !wait_for_query_results?
+        # => HTTPClient#wait_for_query_results?
         # No delay remains: try the next connection target without waiting for IO.
         next if ends_at.nil?
+        # 未試行の接続候補が存在する
+        # or Resolution Delayが設定されていない
+        # or Connection Attempt Delayが設定されていない
 
         if ends_at == Float::INFINITY
           raise last_error || SocketError.new("no addresses resolved for #{HOST}")
@@ -180,7 +188,6 @@ class HTTPClient
       puts "[DEBUG] #{count}: writable_fds #{writable_fds || 'nil'}" if DEBUG
       puts "[DEBUG] #{count}: tcp_connecting_sockets #{@tcp_connecting_sockets}" if DEBUG
 
-      # WIP
       ssl_writable_sockets, tcp_writable_sockets = (writable_fds || []).partition {
         @tls_handshaking_sockets.key?(it)
       }
@@ -197,6 +204,7 @@ class HTTPClient
 
             if @use_ssl
               if (error = nonblocking_connect_with_tls(writable_socket, ctx))
+                # => HTTPClient#nonblocking_connect_with_tls
                 last_error = error
                 @connection_attempt_delay_expires_at = nil
               end
@@ -227,25 +235,29 @@ class HTTPClient
         @tls_handshaking_sockets.key?(it)
       }
 
-      # WIP
       (ssl_ready_sockets + ssl_writable_sockets).uniq.each do |ssl_socket|
         break if @tls_connected_socket
 
-        if (error = advance_tls_handshake(ssl_socket))
+        if (error = advance_tls_handshake(ssl_socket)) # => HTTPClient#advance_tls_handshake
           last_error = error
           @connection_attempt_delay_expires_at = nil
         end
       end
 
-      if last_error && !@tcp_connected_socket && !@tls_connected_socket &&
-          @tls_handshaking_sockets.empty? && @tcp_connecting_sockets.empty? &&
-          !@connection_planner.connection_target_available? && !@network_query_result_channel.pending?
+      if last_error &&
+          !@tcp_connected_socket &&
+          !@tls_connected_socket &&
+          @tls_handshaking_sockets.empty? &&
+          @tcp_connecting_sockets.empty? &&
+          !@connection_planner.connection_target_available? && # => ConnectionPlanner#connection_target_available?
+          !@network_query_result_channel.pending? # => NetworkQueryResultChannel#pending?
+
         raise last_error
       end
 
       puts "[DEBUG] #{count}: ** Check for hostname resolution finish **" if DEBUG
       puts "[DEBUG] #{count}: hostname_resolved #{hostname_resolved}" if DEBUG
-      if hostname_resolved.any? # WIP
+      if hostname_resolved.any?
         while (result = @network_query_result_channel.get) # => NetworkQueryResultChannel#get
           # result = HTTPClient::NetworkQueryResultChannel::ResolutionResult(:type, :hostname, :records, :error)
 
@@ -272,9 +284,9 @@ class HTTPClient
           end
         end
 
-        @network_query_result_channel.close_if_done
+        @network_query_result_channel.close_if_done # => NetworkQueryResultChannel#close_if_done
 
-        if @connection_planner.connection_target_available?
+        if @connection_planner.connection_target_available? # => ConnectionPlanner#connection_target_available?
           if @connection_planner.resolved?(HTTPS_TYPE) &&
              @connection_planner.resolved?(@connection_planner.preferred_type)
             puts "[DEBUG] #{count}: Ready to start connecting" if DEBUG
@@ -291,12 +303,12 @@ class HTTPClient
       break if @tcp_connected_socket || @tls_connected_socket
     end
 
-    cancel_pending_operations
+    cancel_pending_operations # => HTTPClient#cancel_pending_operations
 
     socket = @tls_connected_socket || @tcp_connected_socket
     request(socket)
   ensure
-    cancel_pending_operations
+    cancel_pending_operations # => HTTPClient#cancel_pending_operations
     close_socket(@tls_connected_socket)
     close_socket(@tcp_connected_socket)
   end
@@ -314,12 +326,19 @@ class HTTPClient
 
   private
 
+  # HTTPClient#wait_for_query_results?
   def wait_for_query_results?
+    # PREF64の検出待ち
     if @nat64_discovery.pending? && @network_query_result_channel.waiting_for_last_result?
+      # => NAT64PrefixDiscovery#pending?
+      # => NetworkQueryResultChannel#waiting_for_last_result?
+
       return @connection_planner.needs_nat64_prefix?
+      # => ConnectionPlanner#needs_nat64_prefix? PREF64の検出結果が必要?
     end
 
     @network_query_result_channel.pending?
+    # => NetworkQueryResultChannel#pending? 未回収の問い合わせ結果がある?
   end
 
   # HTTPClient#resolve_nat64_prefix_asynchronously!
@@ -438,8 +457,9 @@ class HTTPClient
     nil
   end
 
+  # HTTPClient#cancel_pending_operations
   def cancel_pending_operations
-    @connection_planner.discard_nat64_retries
+    @connection_planner.discard_nat64_retries # => ConnectionPlanner#discard_nat64_retries
 
     [@tcp_connecting_sockets, @tls_handshaking_sockets].each do |connections|
       connections.each_key do |socket|
@@ -521,19 +541,21 @@ class HTTPClient
     nil
   end
 
+  # HTTPClient#nonblocking_connect_with_tls
   def nonblocking_connect_with_tls(tcp_socket, ctx)
     ssl_socket = OpenSSL::SSL::SSLSocket.new(tcp_socket, ctx)
     ssl_socket.sync_close = true
     # RFC 9460 Section 9.4: SNI identifies the origin, not the TargetName.
     ssl_socket.hostname = HOST
 
-    advance_tls_handshake(ssl_socket)
+    advance_tls_handshake(ssl_socket) # => HTTPClient#advance_tls_handshake
   rescue OpenSSL::SSL::SSLError, SystemCallError => e
     close_socket(ssl_socket)
     close_socket(tcp_socket)
     e
   end
 
+  # HTTPClient#advance_tls_handshake
   # Return nil on success or IO wait, and the exception on failure.
   def advance_tls_handshake(ssl_socket)
     ssl_socket.connect_nonblock
@@ -609,10 +631,12 @@ class HTTPClient
       @pending_count += 1
     end
 
+    # NetworkQueryResultChannel#pending?
     def pending?
       @pending_count.positive?
     end
 
+    # NetworkQueryResultChannel#waiting_for_last_result?
     def waiting_for_last_result?
       @pending_count == 1 && @mutex.synchronize { @results.empty? }
     end
@@ -643,6 +667,7 @@ class HTTPClient
       res
     end
 
+    # NetworkQueryResultChannel#close_if_done
     def close_if_done
       return if @notifier.nil?
       close_all if @pending_count.zero?
@@ -677,6 +702,7 @@ class HTTPClient
       @status = :pending
     end
 
+    # NAT64PrefixDiscovery#pending?
     def pending?
       @status == :pending
     end
@@ -860,8 +886,9 @@ class HTTPClient
         end
       end
 
+      # ConnectionPlan#next_endpoint
       def next_endpoint(family, resolved)
-        address = unselected_endpoint(family, resolved)
+        address = unselected_endpoint(family, resolved) # => ConnectionPlan#unselected_endpoint
         return unless address
 
         @selected_endpoints << address
@@ -960,7 +987,7 @@ class HTTPClient
       # NAT64の管理
       @address_translator = AddressTranslator.new # 全ConnectionPlanでPREF64と変換結果を共有する
       @nat64_retries = [] # IPv4の接続試行時にENETUNREACHが発生した場合にNAT64経由で再試行する接続先
-      # [[#<SSLContext>, #<Resolv::IPv4>, ホスト名, ポート番号], ...]
+      # [[#<ConnectionPlan>, #<Resolv::IPv4>], ...]
 
       # AliasModeの管理
       @alias_redirect_count = 0
@@ -995,12 +1022,13 @@ class HTTPClient
       end
     end
 
+    # ConnectionPlanner#needs_nat64_prefix?
     def needs_nat64_prefix?
       !@query_record_types.include?(A_TYPE) || @nat64_retries.any?
     end
 
     def queue_nat64_retry(target)
-      _, address, _ = target
+      _plan, address = target
       return if @address_translator.synthesis_excluded?(address)
 
       @nat64_retries << target
@@ -1011,25 +1039,28 @@ class HTTPClient
       @nat64_retries.clear
     end
 
+    # ConnectionPlanner#next_connection_target
+    # 接続候補があれば [plan, address]、なければ nil を返す
     def next_connection_target
       # 先にIPv4経路を試して失敗 -> NAT64 prefixを取得して再試行できるようになったもの
       # リストと無関係に接続試行することになるけど、
       # NAT64 prefixを非同期で取得する仕様自体が実装判断なので実装上の事情に合わせている
       # (NAT64 prefixを取得済みの場合は即時合成した方がいいかもしれないが検討中...)
       if @address_translator.nat64_prefix && @nat64_retries.any?
-        ctx, address, hostname, port = @nat64_retries.shift
-        return [ctx, @address_translator.synthesize(address), hostname, port]
+        plan, address = @nat64_retries.shift
+        return [plan, @address_translator.synthesize(address)]
       end
 
-      ordered_plans.each do |(hostname, _priority, _https_rr), plan|
+      ordered_plans.each do |(hostname, _priority, _https_rr), plan| # => ConnectionPlanner#ordered_plans
         resolved = fetch_resolved_addresses(hostname) # => ConnectionPlanner#fetch_resolved_addresses
 
-        precedences(plan.last_family).each do |family|
-          address = plan.next_endpoint(family, resolved)
+        precedences(plan.last_family).each do |family| # => ConnectionPlanner#precedences
+          # まだ接続を試行していないエンドポイントを選択
+          address = plan.next_endpoint(family, resolved) # => ConnectionPlan#next_endpoint
 
           next unless address
 
-          return [plan.ctx, address, hostname, plan.port]
+          return [plan, address]
         end
       end
 
@@ -1070,20 +1101,14 @@ class HTTPClient
     # NAT64経由で再試行する予定の接続先のうち、合成後のIPv6アドレスを既に試行しているエンドポイントを除外する
     def discard_attempted_nat64_retries!
       # @nat64_retries = IPv4でTCP接続試行を行い、即座にENETUNREACHが発生した接続先
-      # [[#<SSLContext>, #<Resolv::IPv4>, ホスト名, ポート番号], ...]
-      return if @nat64_retries.empty?
+      # [[#<ConnectionPlan>, #<Resolv::IPv4>], ...]
+      @nat64_retries.delete_if do |plan, address|
+        synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
+        # => AddressTranslator#synthesize
 
-      @connection_plans.each do |(hostname, _priority, _https_rr), plan|
-        @nat64_retries.delete_if do |ctx, address, host, port|
-          if ctx == plan.ctx && host == hostname && port == plan.port
-            synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
-            # => AddressTranslator#synthesize
-
-            # 合成先のIPv6アドレスを選択済みなら再試行候補から削除する
-            plan.selected_exact_endpoint?(synthesized_address)
-            # => ConnectionPlan#selected_exact_endpoint?
-          end
-        end
+        # 合成先のIPv6アドレスを選択済みなら再試行候補から削除する
+        plan.selected_exact_endpoint?(synthesized_address)
+        # => ConnectionPlan#selected_exact_endpoint?
       end
     end
 
@@ -1113,10 +1138,10 @@ class HTTPClient
       end
 
       # mandatoryやALPNの条件を満たさないレコードを除外してConnectionPlanを作成
-      available_plans = result.records.filter_map { |rr| build_connection_plan!(rr) }
-      # => ConnectionPlanner#build_connection_plan!
+      available_plans = result.records.filter_map { |rr| build_service_plan(rr) }
+      # => ConnectionPlanner#build_service_plan
 
-      # 作成したConnectionPlannを優先度でソート
+      # 作成したConnectionPlanを優先度でソート
       sorted_plans = available_plans.sort_by { |plan| plan.rr.priority }
 
       sorted_plans.each do |plan|
@@ -1241,9 +1266,18 @@ class HTTPClient
     end
 
     # ConnectionPlanner#add_fallback_plan
+    # オリジンのポートを使い、アドレスヒントなしで接続候補を作成する
     def add_fallback_plan(hostname)
       key = [hostname, Float::INFINITY] # HTTPS RR由来の接続候補よりも優先度が低い
-      @connection_plans[key] ||= build_connection_plan! # => ConnectionPlanner#build_connection_plan!
+      @connection_plans[key] ||= ConnectionPlan.new(
+        rr: nil,
+        port: @origin_port,
+        ctx: build_ssl_context,
+        address_translator: @address_translator,
+        ipv6_address_hints: [],
+        ipv4_address_hints: [],
+        ipv4_address_available: @ipv4_address_available,
+      )
     end
 
     # ConnectionPlanner#ipv6_addresses_usable?
@@ -1271,26 +1305,24 @@ class HTTPClient
       ctx
     end
 
-    # ConnectionPlanner#build_connection_plan!
-    def build_connection_plan!(https_rr = nil)
-      if https_rr
-        return if !mandatory_params_supported?(https_rr)
-        # => ConnectionPlanner#mandatory_params_supported? 必須パラメータの検証
-        return if extract_alpn_protocols_from_rr(https_rr).empty?
-        # => ConnectionPlanner#extract_alpn_protocols_from_rr 利用可能なアプリケーションプロトコル一覧を取得
-      end
+    # ConnectionPlanner#build_service_plan
+    def build_service_plan(rr)
+      return unless mandatory_params_supported?(rr)
+      # => ConnectionPlanner#mandatory_params_supported? 必須パラメータの検証
+      return if extract_alpn_protocols_from_rr(rr).empty?
+      # => ConnectionPlanner#extract_alpn_protocols_from_rr 利用可能なアプリケーションプロトコル一覧を取得
 
       # HTTPS RRのSvcParamKey 6 (ipv6hint) からアドレス一覧を取得
-      ipv6_hint_addresses = ipv6_addresses_usable? && https_rr&.params&.[](6)&.addresses || []
+      ipv6_hint_addresses = ipv6_addresses_usable? && rr.params[6]&.addresses || []
       # => ConnectionPlanner#ipv6_addresses_usable?
 
       # HTTPS RRのSvcParamKey 4 (ipv4hint) からアドレス一覧を取得
-      ipv4_hint_addresses = https_rr&.params&.[](4)&.addresses || []
+      ipv4_hint_addresses = rr.params[4]&.addresses || []
 
       # ConnectionPlanを作成
       ConnectionPlan.new(
-        rr: https_rr, # HTTPS RR
-        port: https_rr&.params&.[](3)&.port || @origin_port, # SvcParamKey 3 (port) || オリジンのポート番号
+        rr: rr, # HTTPS RR
+        port: rr.params[3]&.port || @origin_port, # SvcParamKey 3 (port) || オリジンのポート番号
         ctx: build_ssl_context, # => ConnectionPlanner#build_ssl_context 新しいSSLContextを作成
         address_translator: @address_translator, # #<AddressTranslator>
         ipv6_address_hints: ipv6_hint_addresses.uniq, # IPv6ヒント
@@ -1339,25 +1371,28 @@ class HTTPClient
       svcb_alpn_set & SUPPORTED_PROTOCOLS
     end
 
+    # ConnectionPlanner#ordered_plans
     def ordered_plans
-      @connection_plans.sort_by { |key, plan|
-        hostname, priority = key
+      @connection_plans.sort_by { |(hostname, priority, _), plan|
+        # 接続候補を0/1/2に分類
         group =
-          if    plan.rr then 0
-          elsif hostname == @alias_fallback_hostname then 1
-          else  2
+          if    plan.rr then 0 # ServiceMode由来
+          elsif hostname == @alias_fallback_hostname then 1 # AliasModeのフォールバック
+          else  2 # オリジンへのフォールバックなど
           end
 
-        @plan_order[key] ||= rand
-        [group, priority, @plan_order[key]]
+        @plan_order[plan] ||= rand
+        # グループ > 優先度 > 乱数でソート
+        [group, priority, @plan_order[plan]]
       }
     end
 
+    # ConnectionPlanner#precedences
     def precedences(last_family)
-      if last_family == Socket::AF_INET6 then PRIORITY_ON_V4
-      elsif last_family == Socket::AF_INET then PRIORITY_ON_V6
-      elsif ipv6_addresses_usable? then PRIORITY_ON_V6
-      else PRIORITY_ON_V4
+      if last_family == Socket::AF_INET6 then PRIORITY_ON_V4 # 前回IPv6を選択した場合
+      elsif last_family == Socket::AF_INET then PRIORITY_ON_V6 # 前回IPv4を選択した場合
+      elsif ipv6_addresses_usable? then PRIORITY_ON_V6 # 初回かつIPv6が利用できる場合
+      else PRIORITY_ON_V4 # 初回かつIPv6が利用できない場合
       end
     end
 
