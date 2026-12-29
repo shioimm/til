@@ -35,17 +35,120 @@ class HTTPClient
     @ipv6_address_available = ipv6_address_available
 
     @resolver = Resolv::DNS.new(nameserver_port: [NAMESERVER], raise_timeout_errors: true)
+    @nat64_discovery = NAT64PrefixDiscovery.new(@resolver)
+    @network_query_result_channel = NetworkQueryResultChannel.new
+    @network_query_threads = []
   end
 
   def run
+    if ipv6_address_available?
+      resolve_nat64_prefix_asynchronously!
+    else
+      puts "[DEBUG] Skipping PREF64 discovery: no IPv6 source address available" if DEBUG
+    end
+
     count = 0 if DEBUG
     last_error = nil
 
     loop do
       count += 1 if DEBUG
 
-      break
+      break unless @network_query_result_channel.pending?
+
+      ends_at = Float::INFINITY # TEMP
+      timeout = second_to_timeout(current_clock_time, ends_at)
+
+      puts "[DEBUG] #{count}: ** Start to wait **" if DEBUG
+      puts "[DEBUG] #{count}: IO.select(#{@network_query_result_channel.notifier}, nil, nil, #{timeout.inspect})" if DEBUG
+      IO.select(
+        @network_query_result_channel.notifier,
+        nil,
+        nil,
+        timeout
+      )
+
+      while (result = @network_query_result_channel.get)
+        raise result.error if result.unexpected_error?
+
+        case result.type
+        when NAT64_PREFIX_RESULT
+          prefix = result.success? ? result.records.first : nil
+          puts "[DEBUG] #{count}: PREF64 #{prefix || 'not found'}" if DEBUG
+          @nat64_discovery.complete!(prefix)
+        end
+      end
     end
+  ensure
+    @network_query_threads.each(&:exit)
+    @network_query_threads.each(&:join)
+    @network_query_result_channel.close_all
+  end
+
+  private
+
+  def ipv4_address_available?
+    if @ipv4_address_available.nil?
+      available_address_families.include?(Socket::AF_INET)
+    else
+      @ipv4_address_available
+    end
+  end
+
+  def ipv6_address_available?
+    if @ipv6_address_available.nil?
+      available_address_families.include?(Socket::AF_INET6)
+    else
+      @ipv6_address_available
+    end
+  end
+
+  def available_address_families
+    @available_address_families ||= Socket.getifaddrs.filter_map { |ifaddr|
+      next if (ifaddr.flags & Socket::IFF_UP).zero?
+      next if (ifaddr.flags & Socket::IFF_LOOPBACK).positive?
+
+      addr = ifaddr.addr
+      next unless addr&.ip?
+
+      ip = IPAddr.new(addr.ip_address.partition("%").first)
+      next if ip.to_i.zero? || ip.loopback? || ip.link_local?
+
+      addr.afamily
+    }.uniq
+  end
+
+  def resolve_nat64_prefix_asynchronously!
+    puts "[DEBUG] Starting PREF64 discovery: #{NAT64PrefixDiscovery::WELL_KNOWN_HOSTNAME} AAAA" if DEBUG
+    @nat64_discovery.start!
+
+    query_asynchronously!(NAT64_PREFIX_RESULT, NAT64PrefixDiscovery::WELL_KNOWN_HOSTNAME) do
+      [@nat64_discovery.discover!].compact
+    end
+  end
+
+  def query_asynchronously!(type, hostname)
+    @network_query_result_channel.expect_result(type)
+
+    thread = Thread.new do
+      records = yield
+      @network_query_result_channel.add(type, hostname, records:)
+    rescue => e
+      @network_query_result_channel.add(type, hostname, error: e)
+    end
+
+    Thread.pass
+    @network_query_threads.push(thread)
+  end
+
+  def current_clock_time
+    Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  end
+
+  def second_to_timeout(started_at, ends_at)
+    return nil if ends_at == Float::INFINITY || ends_at.nil?
+
+    remaining = (ends_at - started_at)
+    remaining.negative? ? 0 : remaining
   end
 
   class NetworkQueryResultChannel
