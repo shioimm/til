@@ -13,6 +13,9 @@ class HTTPClient
   A_TYPE     = Resolv::DNS::Resource::IN::A
   HTTPS_TYPE = Resolv::DNS::Resource::IN::HTTPS
 
+  NAT64_PREFIX_RESULT = :nat64_prefix_detected
+  NAT64_PREFIX_LENGTHS = [32, 40, 48, 56, 64, 96].freeze
+
   NAMESERVER = ["127.0.0.1", 5300]
   HOST = "localhost"
   HTTPS_PORT = 8443
@@ -42,6 +45,69 @@ class HTTPClient
       count += 1 if DEBUG
 
       break
+    end
+  end
+
+  class NAT64PrefixDiscovery
+    WELL_KNOWN_HOSTNAME = "ipv4only.arpa"
+
+    WELL_KNOWN_IPV4_ADDRESSES = [
+      IPAddr.new("192.0.0.170").to_i,
+      IPAddr.new("192.0.0.171").to_i,
+    ].freeze
+
+    attr_reader :prefix
+
+    def initialize(resolver)
+      @resolver = resolver
+      @prefix = nil
+      @status = :not_started
+    end
+
+    def start!
+      @status = :pending
+    end
+
+    def pending?
+      @status == :pending
+    end
+
+    def discover!
+      records = @resolver.getresources(WELL_KNOWN_HOSTNAME, HTTPClient::AAAA_TYPE)
+      extract_prefix!(records)
+    end
+
+    def complete!(prefix)
+      @prefix = prefix
+      @status = :completed
+    end
+
+    def completed?
+      @status == :completed
+    end
+
+    private
+
+    def extract_prefix!(records)
+      addresses = records.map { |rr| AddrInt.new(IPAddr.new_ntoh(rr.address.address).to_i) }
+      prefixed_v4s = {}
+
+      addresses.each do |addr_int|
+        HTTPClient::NAT64_PREFIX_LENGTHS.each do |prefix_len|
+          next if prefix_len < 96 && !addr_int.u_octet_zero?
+
+          v4 = addr_int.embedded_ipv4(prefix_len)
+          next unless WELL_KNOWN_IPV4_ADDRESSES.include?(v4)
+
+          label = addr_int.label(prefix_len)
+          existing_v4s = prefixed_v4s[label] || []
+          prefixed_v4s[label] = existing_v4s | [v4]
+
+          return label if WELL_KNOWN_IPV4_ADDRESSES.all? { |known| prefixed_v4s[label].include?(known) }
+        end
+      end
+
+      nil
     end
   end
 
