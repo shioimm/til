@@ -130,8 +130,14 @@ class HTTPClient
           end
         end
 
-        if queryable_record_types.include?(A_TYPE) && !@connection_planner.queried?(HOST, A_TYPE)
-          resolve_hostname_asynchronously!(A_TYPE)
+        @connection_planner.target_hostnames.each do |hostname|
+          if queryable_record_types.include?(AAAA_TYPE) && !@connection_planner.queried?(hostname, AAAA_TYPE)
+            resolve_hostname_asynchronously!(AAAA_TYPE, hostname)
+          end
+
+          if queryable_record_types.include?(A_TYPE) && !@connection_planner.queried?(hostname, A_TYPE)
+            resolve_hostname_asynchronously!(A_TYPE, hostname)
+          end
         end
       end
     end
@@ -352,6 +358,7 @@ class HTTPClient
       @ipv6_address_available = ipv6_address_available
       @resolved_addresses = {}
       @connection_plans = {}
+      @plan_order = {}
       @alias_fallback_hostname = nil
     end
 
@@ -405,7 +412,25 @@ class HTTPClient
       )
     end
 
+    def target_hostnames
+      # オリジンのPlanが登録される前にPREF64を取得する場合もある
+      ordered_plans.map { |(hostname, _priority, _https_rr), _plan| hostname } | [HOST]
+    end
+
     private
+
+    def ordered_plans
+      @connection_plans.sort_by { |(hostname, priority, _), plan|
+        group =
+          if    plan.rr then 0
+          elsif hostname == @alias_fallback_hostname then 1
+          else  2
+          end
+
+        @plan_order[plan] ||= rand
+        [group, priority, @plan_order[plan]]
+      }
+    end
 
     def build_ssl_context
       ctx = ::OpenSSL::SSL::SSLContext.new
