@@ -115,13 +115,13 @@ class HTTPClient
         when result.type == HTTPS_TYPE # HTTPS
           if !result.success?
             last_error = result.error
-          elsif (alias_record = result.records.select(&:alias_mode?).sample)
+          elsif (alias_record = result.records.select(&:alias_mode?).sample) # AliasMode
             alias_redirect_count += 1
 
             if alias_redirect_count <= MAX_ALIAS_REDIRECTS
               resolve_hostname_asynchronously!(HTTPS_TYPE, alias_record.target.to_s)
             end
-          else
+          else # ServiceMode
             result.records.each do |rr|
               plan = @connection_planner.build_service_plan(rr)
               next unless plan
