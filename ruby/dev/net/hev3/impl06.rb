@@ -45,6 +45,7 @@ class HTTPClient
     )
     @network_query_result_channel = NetworkQueryResultChannel.new
     @network_query_threads = []
+    @resolution_delay_expires_at = nil
   end
 
   def run
@@ -67,23 +68,33 @@ class HTTPClient
     count = 0 if DEBUG
     last_error = nil
     alias_redirect_count = 0
+    resolution_delay_elapsed = false
 
     loop do
       count += 1 if DEBUG
 
       break unless @network_query_result_channel.pending?
 
-      ends_at = Float::INFINITY # TEMP
+      ends_at = @resolution_delay_expires_at || Float::INFINITY
       timeout = second_to_timeout(current_clock_time, ends_at)
 
       puts "[DEBUG] #{count}: ** Start to wait **" if DEBUG
       puts "[DEBUG] #{count}: IO.select(#{@network_query_result_channel.notifier}, nil, nil, #{timeout.inspect})" if DEBUG
-      IO.select(
+      readable_fds, = IO.select(
         @network_query_result_channel.notifier,
         nil,
         nil,
         timeout
       )
+
+      now = current_clock_time
+      if expired?(now, @resolution_delay_expires_at)
+        puts "[DEBUG] #{count}: Resolution Delay expired" if DEBUG
+        @resolution_delay_expires_at = nil
+        resolution_delay_elapsed = true
+      end
+
+      next unless readable_fds
 
       while (result = @network_query_result_channel.get)
         raise result.error if result.unexpected_error?
@@ -170,6 +181,18 @@ class HTTPClient
       end
 
       @network_query_result_channel.close_if_done
+
+      if @connection_planner.connection_target_available?
+        if @name_resolution_status.resolved?(HTTPS_TYPE) &&
+           @name_resolution_status.resolved?(@connection_planner.preferred_type)
+          puts "[DEBUG] #{count}: Ready to start connecting" if DEBUG
+          @resolution_delay_expires_at = nil
+        elsif @resolution_delay_expires_at.nil? && !resolution_delay_elapsed
+          # (実装判断) 満了後に別の問い合わせ結果が届いても、初回接続の待ち時間を延ばさない。
+          puts "[DEBUG] #{count}: Resolution Delay is ready" if DEBUG
+          @resolution_delay_expires_at = now + RESOLUTION_DELAY
+        end
+      end
     end
   ensure
     @network_query_threads.each(&:exit)
@@ -284,6 +307,10 @@ class HTTPClient
 
     remaining = (ends_at - started_at)
     remaining.negative? ? 0 : remaining
+  end
+
+  def expired?(started_at, ends_at)
+    second_to_timeout(started_at, ends_at)&.zero?
   end
 
   # (実装判断)
