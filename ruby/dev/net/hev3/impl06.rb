@@ -42,6 +42,10 @@ class HTTPClient
 
   def run
     if ipv6_address_available?
+      # (実装判断)
+      # IPv4経路がない場合はPREF64を取得してアドレス合成する (MUST) 、
+      # かつRAからPREF64を得られない場合はDNSによる検出を行う (SHOULD) 、
+      # なんだけどRAからPREF64を得る手段がないのでこうなる
       resolve_nat64_prefix_asynchronously!
     else
       puts "[DEBUG] Skipping PREF64 discovery: no IPv6 source address available" if DEBUG
@@ -93,6 +97,9 @@ class HTTPClient
   def resolve_hostname_asynchronously!(type, hostname = HOST)
     query_asynchronously!(type, hostname) do
       if hostname == HOST && [AAAA_TYPE, A_TYPE].include?(type)
+        # (実装判断)
+        # 仕様にnsswitch.confについての記述がないので、
+        # ServiceModeで取得したホスト名の名前解決はDNSに問い合わせていいんじゃないかと思っている
         initial_getresources(type) # => HTTPClient#initial_getresources
       else
         @resolver.getresources(hostname, type)
