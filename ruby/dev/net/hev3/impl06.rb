@@ -103,7 +103,15 @@ class HTTPClient
               resolve_hostname_asynchronously!(HTTPS_TYPE, alias_record.target.to_s)
             end
           else
-            # 利用可能なServiceModeレコードを抽出する
+            result.records.each do |rr|
+              plan = @connection_planner.build_service_plan(rr)
+              next unless plan
+
+              target_name = plan.rr.target.to_s
+              hostname = target_name.empty? ? result.hostname : target_name
+              @connection_planner.add_service_plan(hostname, plan)
+            end
+
             # AliasModeを経由していればフォールバック先を決定する
           end
         when address_record_type?(result.type) # A/AAAA
@@ -334,6 +342,8 @@ class HTTPClient
       @origin_port = origin_port
       @ipv6_address_available = ipv6_address_available
       @resolved_addresses = {}
+      @connection_plans = {}
+      @alias_fallback_hostname = nil
     end
 
     def queried?(hostname, type)
@@ -368,6 +378,15 @@ class HTTPClient
         ipv6_address_hints: ipv6_hint_addresses.uniq,
         ipv4_address_hints: ipv4_hint_addresses.uniq,
       )
+    end
+
+    def add_service_plan(hostname, plan)
+      if hostname != HOST && hostname != @alias_fallback_hostname
+        @connection_plans.delete([hostname, Float::INFINITY])
+      end
+
+      service_plan_key = [hostname, plan.rr.priority, plan.rr]
+      @connection_plans[service_plan_key] ||= plan
     end
 
     private
