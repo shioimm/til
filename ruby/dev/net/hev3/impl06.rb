@@ -52,9 +52,9 @@ class HTTPClient
       puts "[DEBUG] Skipping PREF64 discovery: no IPv6 source address available" if DEBUG
     end
 
-    query_record_types = record_types
+    queryable_record_types = initial_record_types
 
-    query_record_types.each do |type|
+    queryable_record_types.each do |type|
       resolve_hostname_asynchronously!(type)
     end
 
@@ -132,7 +132,7 @@ class HTTPClient
     [AAAA_TYPE, A_TYPE].include?(type)
   end
 
-  def record_types
+  def initial_record_types
     if ipv6_address_available? && ipv4_address_available?
       [HTTPS_TYPE, AAAA_TYPE, A_TYPE]
     elsif ipv6_address_available?
