@@ -274,6 +274,30 @@ class HTTPClient
     end
   end
 
+  class ConnectionPlanner
+    def initialize
+      @resolved_addresses = {}
+    end
+
+    def queried?(hostname, type)
+      @resolved_addresses.fetch(hostname, {}).key?(type)
+    end
+
+    def mark_queried(hostname, type)
+      @resolved_addresses[hostname] ||= {}
+      @resolved_addresses[hostname][type] ||= nil
+    end
+
+    def fetch_resolved_addresses(hostname)
+      @resolved_addresses.fetch(hostname, {}).compact
+    end
+
+    def store_resolved_addresses(hostname, type, addresses)
+      @resolved_addresses[hostname] ||= {}
+      @resolved_addresses[hostname][type] = addresses.uniq
+    end
+  end
+
   class NAT64PrefixDiscovery
     WELL_KNOWN_HOSTNAME = "ipv4only.arpa"
 
