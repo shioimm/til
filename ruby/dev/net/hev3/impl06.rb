@@ -121,6 +121,10 @@ class HTTPClient
           if result.success?
             addresses = result.records.map(&:address)
             @connection_planner.store_resolved_addresses(result.hostname, result.type, addresses)
+
+            if result.hostname == HOST
+              @connection_planner.add_fallback_plan(result.hostname)
+            end
           else
             last_error = result.error
           end
@@ -386,10 +390,6 @@ class HTTPClient
     end
 
     def add_service_plan(hostname, plan)
-      if hostname != HOST && hostname != @alias_fallback_hostname
-        @connection_plans.delete([hostname, Float::INFINITY])
-      end
-
       service_plan_key = [hostname, plan.rr.priority, plan.rr]
       @connection_plans[service_plan_key] ||= plan
     end
