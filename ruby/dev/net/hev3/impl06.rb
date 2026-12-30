@@ -22,6 +22,7 @@ class HTTPClient
   HTTP_PORT = 8080
   RESOLUTION_DELAY = 0.025
   CONNECTION_ATTEMPT_DELAY = 0.25
+  MAX_ALIAS_REDIRECTS = 8
 
   def self.run(**options)
     self.new(**options).run
@@ -60,6 +61,7 @@ class HTTPClient
 
     count = 0 if DEBUG
     last_error = nil
+    alias_redirect_count = 0
 
     loop do
       count += 1 if DEBUG
@@ -91,6 +93,19 @@ class HTTPClient
           end
 
           @nat64_discovery.complete!(prefix)
+        when result.type == HTTPS_TYPE # HTTPS
+          if !result.success?
+            last_error = result.error
+          elsif (alias_record = result.records.select(&:alias_mode?).sample)
+            alias_redirect_count += 1
+
+            if alias_redirect_count <= MAX_ALIAS_REDIRECTS
+              resolve_hostname_asynchronously!(HTTPS_TYPE, alias_record.target.to_s)
+            end
+          else
+            # 利用可能なServiceModeレコードを抽出する
+            # AliasModeを経由していればフォールバック先を決定する
+          end
         when address_record_type?(result.type) # A/AAAA
           if result.success?
             addresses = result.records.map(&:address)

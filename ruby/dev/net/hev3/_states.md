@@ -237,20 +237,19 @@ loop do
       when HTTPS
         if 名前解決に失敗した
           エラーを記録する
-        end
-
-        if AliasModeレコードが存在する
-          AliasModeレコードを1つ選択する
+        elsif AliasModeレコードが存在する
+          AliasModeレコードをランダムに1つ選択する
           リダイレクト回数を増やす
+
+          if リダイレクト回数が上限以内である
+            選択したAliasModeレコードのTargetNameに対するHTTPS問い合わせを開始する
+          end
         else
           利用可能なServiceModeレコードを抽出する
-        end
 
-        if AliasModeのリダイレクトを経験している
-           かつ HTTPSの名前解決に成功した
-           かつ 今回の応答にAliasModeレコードが存在しない
-
-          AliasModeのフォールバック先を決定する
+          if AliasModeのリダイレクトを経験している
+            AliasModeのフォールバック先を決定する
+          end
         end
 
       when AAAA, A
@@ -311,11 +310,6 @@ loop do
       end
 
       # --- 追加の名前解決 ---
-
-      if 未処理のAliasModeレコードが存在する
-         かつ リダイレクト回数が上限以内である
-        AliasModeのTargetNameに対するHTTPS問い合わせを開始する
-      end
 
       名前解決対象のホストごとに do
 
