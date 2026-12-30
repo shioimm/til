@@ -85,6 +85,11 @@ class HTTPClient
         when result.type == NAT64_PREFIX_RESULT # PREF64
           prefix = result.success? ? result.records.first : nil
           puts "[DEBUG] #{count}: PREF64 #{prefix || 'not found'}" if DEBUG
+
+          if prefix
+            queryable_record_types << A_TYPE unless queryable_record_types.include?(A_TYPE)
+          end
+
           @nat64_discovery.complete!(prefix)
         when address_record_type?(result.type) # A/AAAA
           if result.success?
@@ -93,6 +98,10 @@ class HTTPClient
           else
             last_error = result.error
           end
+        end
+
+        if queryable_record_types.include?(A_TYPE) && !@connection_planner.queried?(HOST, A_TYPE)
+          resolve_hostname_asynchronously!(A_TYPE)
         end
       end
     end
