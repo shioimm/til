@@ -37,7 +37,7 @@ class HTTPClient
 
     @resolver = Resolv::DNS.new(nameserver_port: [NAMESERVER], raise_timeout_errors: true)
     @nat64_discovery = NAT64PrefixDiscovery.new(@resolver)
-    @connection_planner = ConnectionPlanner.new
+    @connection_planner = ConnectionPlanner.new(origin_port: @port, ipv6_address_available: ipv6_address_available?)
     @network_query_result_channel = NetworkQueryResultChannel.new
     @network_query_threads = []
   end
@@ -325,7 +325,14 @@ class HTTPClient
       end
     end
 
-    def initialize
+    SUPPORTED_PROTOCOLS = ["h2", "http/1.1"].freeze
+    DEFAULT_ALPN = ["http/1.1"].freeze
+    # mandatory, alpn, no-default-alpn, port, ipv4hint, ipv6hint
+    SUPPORTED_SVC_PARAM_KEYS = [0, 1, 2, 3, 4, 6].freeze
+
+    def initialize(origin_port:, ipv6_address_available:)
+      @origin_port = origin_port
+      @ipv6_address_available = ipv6_address_available
       @resolved_addresses = {}
     end
 
@@ -345,6 +352,62 @@ class HTTPClient
     def store_resolved_addresses(hostname, type, addresses)
       @resolved_addresses[hostname] ||= {}
       @resolved_addresses[hostname][type] = addresses.uniq
+    end
+
+    def build_service_plan(rr)
+      return unless mandatory_params_supported?(rr)
+      return if extract_alpn_protocols_from_rr(rr).empty?
+
+      ipv6_hint_addresses = @ipv6_address_available && rr.params[6]&.addresses || []
+      ipv4_hint_addresses = rr.params[4]&.addresses || []
+
+      ConnectionPlan.new(
+        rr: rr,
+        port: rr.params[3]&.port || @origin_port,
+        ctx: build_ssl_context,
+        ipv6_address_hints: ipv6_hint_addresses.uniq,
+        ipv4_address_hints: ipv4_hint_addresses.uniq,
+      )
+    end
+
+    private
+
+    def build_ssl_context
+      ctx = ::OpenSSL::SSL::SSLContext.new
+      ctx.set_params
+      ctx.alpn_protocols = SUPPORTED_PROTOCOLS
+      ctx
+    end
+
+    def mandatory_params_supported?(rr)
+      mandatory = rr.params[0]
+      return true unless mandatory
+
+      keys = mandatory.keys
+      return false if keys.empty?
+      return false if keys.include?(0)
+      return false unless keys == keys.sort.uniq
+
+      keys.all? { SUPPORTED_SVC_PARAM_KEYS.include?(it) && !rr.params[it].nil? }
+    end
+
+    def extract_alpn_protocols_from_rr(rr)
+      alpn_param = rr.params[1]&.protocol_ids
+      no_default_alpn = rr.params[2]
+
+      return [] if no_default_alpn && alpn_param.nil?
+      return [] if alpn_param&.empty?
+
+      svcb_alpn_set =
+        if alpn_param.nil?
+          DEFAULT_ALPN
+        elsif no_default_alpn
+          alpn_param
+        else
+          (alpn_param + DEFAULT_ALPN).uniq
+        end
+
+      svcb_alpn_set & SUPPORTED_PROTOCOLS
     end
   end
 
