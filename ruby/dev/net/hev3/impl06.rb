@@ -36,6 +36,7 @@ class HTTPClient
 
     @resolver = Resolv::DNS.new(nameserver_port: [NAMESERVER], raise_timeout_errors: true)
     @nat64_discovery = NAT64PrefixDiscovery.new(@resolver)
+    @connection_planner = ConnectionPlanner.new
     @network_query_result_channel = NetworkQueryResultChannel.new
     @network_query_threads = []
   end
@@ -80,11 +81,18 @@ class HTTPClient
       while (result = @network_query_result_channel.get)
         raise result.error if result.unexpected_error?
 
-        case result.type
-        when NAT64_PREFIX_RESULT
+        case
+        when result.type == NAT64_PREFIX_RESULT # PREF64
           prefix = result.success? ? result.records.first : nil
           puts "[DEBUG] #{count}: PREF64 #{prefix || 'not found'}" if DEBUG
           @nat64_discovery.complete!(prefix)
+        when address_record_type?(result.type) # A/AAAA
+          if result.success?
+            addresses = result.records.map(&:address)
+            @connection_planner.store_resolved_addresses(result.hostname, result.type, addresses)
+          else
+            last_error = result.error
+          end
         end
       end
     end
@@ -95,8 +103,10 @@ class HTTPClient
   end
 
   def resolve_hostname_asynchronously!(type, hostname = HOST)
+    @connection_planner.mark_queried(hostname, type) if address_record_type?(type)
+
     query_asynchronously!(type, hostname) do
-      if hostname == HOST && [AAAA_TYPE, A_TYPE].include?(type)
+      if hostname == HOST && address_record_type?(type)
         # (実装判断)
         # 仕様にnsswitch.confについての記述がないので、
         # ServiceModeで取得したホスト名の名前解決はDNSに問い合わせていいんじゃないかと思っている
@@ -116,6 +126,10 @@ class HTTPClient
     Addrinfo.getaddrinfo(HOST, @port, family, :STREAM).filter_map {
       type.new(it.ip_address) if !it.ipv6_linklocal?
     }.uniq
+  end
+
+  def address_record_type?(type)
+    [AAAA_TYPE, A_TYPE].include?(type)
   end
 
   def record_types
