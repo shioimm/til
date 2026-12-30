@@ -313,6 +313,18 @@ class HTTPClient
   end
 
   class ConnectionPlanner
+    class ConnectionPlan
+      attr_reader :rr, :port, :ctx
+
+      def initialize(rr:, port:, ctx:, ipv6_address_hints:, ipv4_address_hints:)
+        @rr = rr
+        @port = port
+        @ctx = ctx
+        @ipv6_address_hints = ipv6_address_hints
+        @ipv4_address_hints = ipv4_address_hints
+      end
+    end
+
     def initialize
       @resolved_addresses = {}
     end
