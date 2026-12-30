@@ -1,0 +1,331 @@
+require "socket"
+require "resolv"
+require "openssl"
+require "ipaddr"
+require "http/2"
+
+require_relative "./getaddrinfo"
+
+DEBUG = true
+
+class HTTPClient
+  AAAA_TYPE  = Resolv::DNS::Resource::IN::AAAA
+  A_TYPE     = Resolv::DNS::Resource::IN::A
+  HTTPS_TYPE = Resolv::DNS::Resource::IN::HTTPS
+
+  NAT64_PREFIX_RESULT = :nat64_prefix_detected
+  NAT64_PREFIX_LENGTHS = [32, 40, 48, 56, 64, 96].freeze
+
+  NAMESERVER = ["127.0.0.1", 5300]
+  HOST = "localhost"
+  HTTPS_PORT = 8443
+  HTTP_PORT = 8080
+  RESOLUTION_DELAY = 0.025
+  CONNECTION_ATTEMPT_DELAY = 0.25
+
+  def self.run(**options)
+    self.new(**options).run
+  end
+
+  def initialize(ipv4_address_available: nil, ipv6_address_available: nil)
+    @use_ssl = ARGV[0] == "https"
+    @port = @use_ssl ? HTTPS_PORT : HTTP_PORT
+
+    @ipv4_address_available = ipv4_address_available
+    @ipv6_address_available = ipv6_address_available
+
+    @resolver = Resolv::DNS.new(nameserver_port: [NAMESERVER], raise_timeout_errors: true)
+    @nat64_discovery = NAT64PrefixDiscovery.new(@resolver)
+    @network_query_result_channel = NetworkQueryResultChannel.new
+    @network_query_threads = []
+  end
+
+  def run
+    if ipv6_address_available?
+      resolve_nat64_prefix_asynchronously!
+    else
+      puts "[DEBUG] Skipping PREF64 discovery: no IPv6 source address available" if DEBUG
+    end
+
+    count = 0 if DEBUG
+    last_error = nil
+
+    loop do
+      count += 1 if DEBUG
+
+      break unless @network_query_result_channel.pending?
+
+      ends_at = Float::INFINITY # TEMP
+      timeout = second_to_timeout(current_clock_time, ends_at)
+
+      puts "[DEBUG] #{count}: ** Start to wait **" if DEBUG
+      puts "[DEBUG] #{count}: IO.select(#{@network_query_result_channel.notifier}, nil, nil, #{timeout.inspect})" if DEBUG
+      IO.select(
+        @network_query_result_channel.notifier,
+        nil,
+        nil,
+        timeout
+      )
+
+      while (result = @network_query_result_channel.get)
+        raise result.error if result.unexpected_error?
+
+        case result.type
+        when NAT64_PREFIX_RESULT
+          prefix = result.success? ? result.records.first : nil
+          puts "[DEBUG] #{count}: PREF64 #{prefix || 'not found'}" if DEBUG
+          @nat64_discovery.complete!(prefix)
+        end
+      end
+    end
+  ensure
+    @network_query_threads.each(&:exit)
+    @network_query_threads.each(&:join)
+    @network_query_result_channel.close_all
+  end
+
+  private
+
+  def ipv4_address_available?
+    if @ipv4_address_available.nil?
+      available_address_families.include?(Socket::AF_INET)
+    else
+      @ipv4_address_available
+    end
+  end
+
+  def ipv6_address_available?
+    if @ipv6_address_available.nil?
+      available_address_families.include?(Socket::AF_INET6)
+    else
+      @ipv6_address_available
+    end
+  end
+
+  def available_address_families
+    @available_address_families ||= Socket.getifaddrs.filter_map { |ifaddr|
+      next if (ifaddr.flags & Socket::IFF_UP).zero?
+      next if (ifaddr.flags & Socket::IFF_LOOPBACK).positive?
+
+      addr = ifaddr.addr
+      next unless addr&.ip?
+
+      ip = IPAddr.new(addr.ip_address.partition("%").first)
+      next if ip.to_i.zero? || ip.loopback? || ip.link_local?
+
+      addr.afamily
+    }.uniq
+  end
+
+  def resolve_nat64_prefix_asynchronously!
+    puts "[DEBUG] Starting PREF64 discovery: #{NAT64PrefixDiscovery::WELL_KNOWN_HOSTNAME} AAAA" if DEBUG
+    @nat64_discovery.start!
+
+    query_asynchronously!(NAT64_PREFIX_RESULT, NAT64PrefixDiscovery::WELL_KNOWN_HOSTNAME) do
+      [@nat64_discovery.discover!].compact
+    end
+  end
+
+  def query_asynchronously!(type, hostname)
+    @network_query_result_channel.expect_result(type)
+
+    thread = Thread.new do
+      records = yield
+      @network_query_result_channel.add(type, hostname, records:)
+    rescue => e
+      @network_query_result_channel.add(type, hostname, error: e)
+    end
+
+    Thread.pass
+    @network_query_threads.push(thread)
+  end
+
+  def current_clock_time
+    Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  end
+
+  def second_to_timeout(started_at, ends_at)
+    return nil if ends_at == Float::INFINITY || ends_at.nil?
+
+    remaining = (ends_at - started_at)
+    remaining.negative? ? 0 : remaining
+  end
+
+  class NetworkQueryResultChannel
+    HOSTNAME_RESOLUTION_QUEUE_UPDATED = 1
+
+    ResolutionResult = Data.define(:type, :hostname, :records, :error) do
+      def success?
+        error.nil?
+      end
+
+      def unexpected_error?
+        case error
+        when nil,
+             Resolv::ResolvError,
+             Resolv::ResolvTimeout,
+             SocketError,
+             Errno::ECONNREFUSED,
+             Errno::ECONNRESET,
+             Errno::ENETUNREACH,
+             Errno::EHOSTUNREACH,
+             Errno::ETIMEDOUT
+          false
+        else
+          true
+        end
+      end
+    end
+
+    attr_reader :notifier
+
+    def initialize
+      @pending_counts = {
+        HTTPClient::AAAA_TYPE => 0,
+        HTTPClient::A_TYPE => 0,
+        HTTPClient::HTTPS_TYPE => 0,
+        HTTPClient::NAT64_PREFIX_RESULT => 0,
+      }
+      @rpipe, @wpipe = IO.pipe
+      @results = []
+      @mutex = Mutex.new
+      @notifier = [@rpipe]
+    end
+
+    def expect_result(type)
+      @pending_counts[type] += 1
+    end
+
+    def pending?
+      @pending_counts.any? { |_, count| count.positive? }
+    end
+
+    def hostname_resolution_pending?
+      @pending_counts.any? { |type, count| type != HTTPClient::NAT64_PREFIX_RESULT && count.positive? }
+    end
+
+    def add(type, hostname, records: [], error: nil)
+      result = ResolutionResult.new(type:, hostname:, records:, error:)
+      @mutex.synchronize do
+        @results << result
+        @wpipe.putc(HOSTNAME_RESOLUTION_QUEUE_UPDATED) if @results.size == 1
+      end
+    end
+
+    def get
+      @mutex.synchronize do
+        result = @results.shift
+        return unless result
+
+        @rpipe.getbyte if @results.empty?
+        @pending_counts[result.type] -= 1
+        result
+      end
+    end
+
+    def close_all
+      @rpipe.close
+      @notifier = nil
+      @wpipe.close
+    end
+  end
+
+  class NAT64PrefixDiscovery
+    WELL_KNOWN_HOSTNAME = "ipv4only.arpa"
+
+    WELL_KNOWN_IPV4_ADDRESSES = [
+      IPAddr.new("192.0.0.170").to_i,
+      IPAddr.new("192.0.0.171").to_i,
+    ].freeze
+
+    attr_reader :prefix
+
+    def initialize(resolver)
+      @resolver = resolver
+      @prefix = nil
+      @status = :not_started
+    end
+
+    def start!
+      @status = :pending
+    end
+
+    def pending?
+      @status == :pending
+    end
+
+    def discover!
+      records = @resolver.getresources(WELL_KNOWN_HOSTNAME, HTTPClient::AAAA_TYPE)
+      extract_prefix!(records)
+    end
+
+    def complete!(prefix)
+      @prefix = prefix
+      @status = :completed
+    end
+
+    def completed?
+      @status == :completed
+    end
+
+    private
+
+    def extract_prefix!(records)
+      addresses = records.map { |rr| AddrInt.new(IPAddr.new_ntoh(rr.address.address).to_i) }
+      prefixed_v4s = {}
+
+      addresses.each do |addr_int|
+        HTTPClient::NAT64_PREFIX_LENGTHS.each do |prefix_len|
+          next if prefix_len < 96 && !addr_int.u_octet_zero?
+
+          v4 = addr_int.embedded_ipv4(prefix_len)
+          next unless WELL_KNOWN_IPV4_ADDRESSES.include?(v4)
+
+          label = addr_int.label(prefix_len)
+          existing_v4s = prefixed_v4s[label] || []
+          prefixed_v4s[label] = existing_v4s | [v4]
+
+          return label if WELL_KNOWN_IPV4_ADDRESSES.all? { |known| prefixed_v4s[label].include?(known) }
+        end
+      end
+
+      nil
+    end
+  end
+
+  class AddrInt
+    def initialize(int)
+      @int = int
+    end
+
+    def u_octet_zero?
+      ((@int >> 56) & 0xff).zero?
+    end
+
+    def embedded_ipv4(prefix_len)
+      case prefix_len
+      when 96 then @int & 0xffffffff
+      when 64 then (@int >> 24) & 0xffffffff
+      when 56 then (((@int >> 64) & 0xff) << 24) | ((@int >> 32) & 0xffffff)
+      when 48 then (((@int >> 64) & 0xffff) << 16) | ((@int >> 40) & 0xffff)
+      when 40 then (((@int >> 64) & 0xffffff) << 8) | ((@int >> 48) & 0xff)
+      when 32 then (@int >> 64) & 0xffffffff
+      end
+    end
+
+    def label(prefix_len)
+      "#{IPAddr.new(nat64_prefix(prefix_len), Socket::AF_INET6)}/#{prefix_len}"
+    end
+
+    private
+
+    def nat64_prefix(prefix_len)
+      shift = 128 - prefix_len
+      (@int >> shift) << shift
+    end
+  end
+
+  private_constant :AddrInt
+end
+
+HTTPClient.run # SSL_CERT_FILE="$HOME/certs/test_cert.pem" ruby ruby/dev/net/hev3/impl06.rb https
