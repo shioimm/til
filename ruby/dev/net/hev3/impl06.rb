@@ -112,7 +112,10 @@ class HTTPClient
               @connection_planner.add_service_plan(hostname, plan)
             end
 
-            # AliasModeを経由していればフォールバック先を決定する
+            if alias_redirect_count.positive?
+              @connection_planner.alias_fallback_hostname = result.hostname
+              @connection_planner.add_fallback_plan(result.hostname)
+            end
           end
         when address_record_type?(result.type) # A/AAAA
           if result.success?
@@ -338,6 +341,8 @@ class HTTPClient
     # mandatory, alpn, no-default-alpn, port, ipv4hint, ipv6hint
     SUPPORTED_SVC_PARAM_KEYS = [0, 1, 2, 3, 4, 6].freeze
 
+    attr_writer :alias_fallback_hostname
+
     def initialize(origin_port:, ipv6_address_available:)
       @origin_port = origin_port
       @ipv6_address_available = ipv6_address_available
@@ -387,6 +392,17 @@ class HTTPClient
 
       service_plan_key = [hostname, plan.rr.priority, plan.rr]
       @connection_plans[service_plan_key] ||= plan
+    end
+
+    def add_fallback_plan(hostname)
+      key = [hostname, Float::INFINITY]
+      @connection_plans[key] ||= ConnectionPlan.new(
+        rr: nil,
+        port: @origin_port,
+        ctx: build_ssl_context,
+        ipv6_address_hints: [],
+        ipv4_address_hints: [],
+      )
     end
 
     private

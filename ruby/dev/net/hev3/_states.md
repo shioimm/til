@@ -276,8 +276,8 @@ loop do
           if AliasModeのリダイレクトを経験している
             今回の問い合わせ先をAliasModeのフォールバック先とする
 
-            if 検証前のHTTPS応答にレコードが1件以上ある
-               かつ 対応するフォールバックPlanが存在しない
+            # HTTPS応答が空でも追加のA/AAAA問い合わせの対象にする
+            if 対応するフォールバックPlanが存在しない
               AliasModeのフォールバックPlanを追加する
             end
           end
