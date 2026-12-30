@@ -38,7 +38,11 @@ class HTTPClient
     @resolver = Resolv::DNS.new(nameserver_port: [NAMESERVER], raise_timeout_errors: true)
     @nat64_discovery = NAT64PrefixDiscovery.new(@resolver)
     @name_resolution_status = NameResolutionStatus.new
-    @connection_planner = ConnectionPlanner.new(origin_port: @port, ipv6_address_available: ipv6_address_available?)
+    @connection_planner = ConnectionPlanner.new(
+      origin_port: @port,
+      ipv6_address_available: ipv6_address_available?,
+      ipv4_address_available: ipv4_address_available?,
+    )
     @network_query_result_channel = NetworkQueryResultChannel.new
     @network_query_threads = []
   end
@@ -90,7 +94,10 @@ class HTTPClient
           puts "[DEBUG] #{count}: PREF64 #{prefix || 'not found'}" if DEBUG
 
           if prefix
+            @connection_planner.apply_nat64_prefix!(prefix)
             queryable_record_types << A_TYPE unless queryable_record_types.include?(A_TYPE)
+          else
+            @connection_planner.discard_nat64_retries
           end
 
           @nat64_discovery.complete!(prefix)
@@ -157,9 +164,7 @@ class HTTPClient
         end
 
         # (実装判断) IPv4送信元がない場合、PREF64取得後にA問い合わせとIPv4ヒントを同時に有効にする
-        if queryable_record_types.include?(A_TYPE) &&
-            !@name_resolution_status.resolved?(A_TYPE) &&
-            @connection_planner.ipv4_address_hints?
+        if !@name_resolution_status.resolved?(A_TYPE) && @connection_planner.ipv4_address_hints?
           @name_resolution_status.mark_resolved(A_TYPE)
         end
       end
@@ -230,6 +235,8 @@ class HTTPClient
     end
   end
 
+  # (実装判断)
+  # デフォルト経路の有無を送信元アドレス候補の有無で代用する
   def available_address_families
     @available_address_families ||= Socket.getifaddrs.filter_map { |ifaddr|
       next if (ifaddr.flags & Socket::IFF_UP).zero?
@@ -385,16 +392,147 @@ class HTTPClient
     end
   end
 
+  class AddressTranslator
+    # HEv3 draft-05 Section 8.3: these IPv4 ranges do not require NAT64 synthesis.
+    NAT64_SYNTHESIS_EXCLUDED_IPV4_RANGES = [
+      IPAddr.new("0.0.0.0/8"),
+      IPAddr.new("127.0.0.0/8"),
+      IPAddr.new("169.254.0.0/16"),
+      IPAddr.new("255.255.255.255/32"),
+    ].freeze
+
+    attr_reader :nat64_prefix
+
+    def initialize
+      @nat64_prefix = nil
+      @synthesized_addresses = {}
+      @desynthesized_addresses = {}
+    end
+
+    def nat64_prefix=(prefix)
+      return if prefix == @nat64_prefix
+
+      @nat64_prefix = prefix
+      @synthesized_addresses.clear
+      @desynthesized_addresses.clear
+    end
+
+    def synthesize(address)
+      @synthesized_addresses[address] ||= begin
+        ipv4_int = IPAddr.new_ntoh(address.address).to_i
+        AddrInt.synthesize(ipv4_int, @nat64_prefix).to_ipaddr
+      end
+    end
+
+    def desynthesize(address)
+      return address unless @nat64_prefix
+      return address if address.is_a?(Resolv::IPv4)
+
+      @desynthesized_addresses[address] ||= desynthesize_ipv6(address)
+    end
+
+    def same_endpoint?(a, b)
+      a == b || desynthesize(a) == desynthesize(b)
+    end
+
+    def synthesis_excluded?(address)
+      ipv4_address = IPAddr.new(address.to_s)
+      NAT64_SYNTHESIS_EXCLUDED_IPV4_RANGES.any? { it.include?(ipv4_address) }
+    end
+
+    private
+
+    def desynthesize_ipv6(address)
+      ipv6_address = IPAddr.new_ntoh(address.address)
+      prefix = IPAddr.new(@nat64_prefix)
+      prefix_len = prefix.prefix
+      return address unless prefix.ipv6? && NAT64_PREFIX_LENGTHS.include?(prefix_len)
+      return address unless prefix.include?(ipv6_address)
+
+      addr_int = AddrInt.new(ipv6_address.to_i)
+      return address unless addr_int.u_octet_zero?
+
+      # RFC 6052 Section 2.2: ignore suffix bits when extracting IPv4.
+      ipv4_address = IPAddr.new(addr_int.embedded_ipv4(prefix_len), Socket::AF_INET)
+      Resolv::IPv4.create(ipv4_address.to_s)
+    end
+  end
+
   class ConnectionPlanner
     class ConnectionPlan
-      attr_reader :rr, :port, :ctx, :ipv6_address_hints, :ipv4_address_hints
+      attr_reader :rr, :port, :ctx
 
-      def initialize(rr:, port:, ctx:, ipv6_address_hints:, ipv4_address_hints:)
+      def initialize(rr:, port:, ctx:, address_translator:, ipv6_address_hints:, ipv4_address_hints:, ipv4_address_available:)
         @rr = rr
         @port = port
         @ctx = ctx
+        @address_translator = address_translator
         @ipv6_address_hints = ipv6_address_hints
         @ipv4_address_hints = ipv4_address_hints
+        @ipv4_address_available = ipv4_address_available
+        @selected_endpoints = []
+      end
+
+      def ipv6_address_hints
+        @ipv6_address_hints
+      end
+
+      def ipv4_address_hints
+        if @ipv4_address_available || @address_translator.nat64_prefix
+          @ipv4_address_hints
+        else
+          []
+        end
+      end
+
+      def next_endpoint(family, resolved)
+        address = unselected_endpoint(family, resolved)
+        return unless address
+
+        @selected_endpoints << address
+        address
+      end
+
+      def last_family
+        return if @selected_endpoints.empty?
+
+        case @address_translator.desynthesize(@selected_endpoints.last)
+        when Resolv::IPv4 then Socket::AF_INET
+        when Resolv::IPv6 then Socket::AF_INET6
+        end
+      end
+
+      def endpoint_available?(family, resolved)
+        !!unselected_endpoint(family, resolved)
+      end
+
+      def selected_endpoint?(address)
+        @selected_endpoints.any? { @address_translator.same_endpoint?(it, address) }
+      end
+
+      def selected_exact_endpoint?(address)
+        @selected_endpoints.include?(address)
+      end
+
+      private
+
+      def unselected_endpoint(family, resolved)
+        address_class = family == Socket::AF_INET6 ? Resolv::IPv6 : Resolv::IPv4
+
+        [AAAA_TYPE, A_TYPE].each do |record_type|
+          hints = (record_type == AAAA_TYPE) ? ipv6_address_hints : ipv4_address_hints
+          addresses = resolved.fetch(record_type, hints)
+
+          addresses.each do |original_address|
+            address = @address_translator.desynthesize(original_address)
+
+            next unless address.is_a?(address_class)
+            next if selected_endpoint?(address)
+            return address
+          end
+        end
+
+        nil
       end
     end
 
@@ -405,13 +543,48 @@ class HTTPClient
 
     attr_writer :alias_fallback_hostname
 
-    def initialize(origin_port:, ipv6_address_available:)
+    def initialize(origin_port:, ipv6_address_available:, ipv4_address_available:)
       @origin_port = origin_port
       @ipv6_address_available = ipv6_address_available
+      @ipv4_address_available = ipv4_address_available
+      @address_translator = AddressTranslator.new
+      @nat64_retries = []
       @resolved_addresses = {}
       @connection_plans = {}
       @plan_order = {}
       @alias_fallback_hostname = nil
+    end
+
+    def apply_nat64_prefix!(prefix)
+      return if prefix.nil? || prefix == @address_translator.nat64_prefix
+
+      @address_translator.nat64_prefix = prefix
+
+      discard_attempted_nat64_retries!
+    end
+
+    def queue_nat64_retry(target)
+      _plan, address = target
+      return if @address_translator.synthesis_excluded?(address)
+
+      @nat64_retries << target
+    end
+
+    def discard_nat64_retries
+      @nat64_retries.clear
+    end
+
+    def connection_target_available?
+      return true if @address_translator.nat64_prefix && @nat64_retries.any?
+
+      @connection_plans.any? { |(hostname, _priority, _https_rr), plan|
+        resolved = fetch_resolved_addresses(hostname)
+        [Socket::AF_INET6, Socket::AF_INET].any? { |family| plan.endpoint_available?(family, resolved) }
+      }
+    end
+
+    def preferred_type
+      @ipv6_address_available ? AAAA_TYPE : A_TYPE
     end
 
     def queried?(hostname, type)
@@ -443,8 +616,10 @@ class HTTPClient
         rr: rr,
         port: rr.params[3]&.port || @origin_port,
         ctx: build_ssl_context,
+        address_translator: @address_translator,
         ipv6_address_hints: ipv6_hint_addresses.uniq,
         ipv4_address_hints: ipv4_hint_addresses.uniq,
+        ipv4_address_available: @ipv4_address_available,
       )
     end
 
@@ -459,8 +634,10 @@ class HTTPClient
         rr: nil,
         port: @origin_port,
         ctx: build_ssl_context,
+        address_translator: @address_translator,
         ipv6_address_hints: [],
         ipv4_address_hints: [],
+        ipv4_address_available: @ipv4_address_available,
       )
     end
 
@@ -478,6 +655,14 @@ class HTTPClient
     end
 
     private
+
+    # Skip a retry only if this plan already selected the synthesized IPv6 address.
+    def discard_attempted_nat64_retries!
+      @nat64_retries.delete_if do |plan, address|
+        synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
+        plan.selected_exact_endpoint?(synthesized_address)
+      end
+    end
 
     def ordered_plans
       @connection_plans.sort_by { |(hostname, priority, _), plan|
@@ -595,8 +780,29 @@ class HTTPClient
   end
 
   class AddrInt
+    def self.synthesize(ipv4_int, nat64_prefix_str)
+      prefix_addr, prefix_len_str = nat64_prefix_str.split("/")
+      prefix_len = prefix_len_str.to_i
+      prefix_int = IPAddr.new(prefix_addr).to_i
+
+      ipv6_int = case prefix_len
+      when 96 then prefix_int | ipv4_int
+      when 64 then prefix_int | (ipv4_int << 24)
+      when 56 then prefix_int | (((ipv4_int >> 24) & 0xff) << 64) | ((ipv4_int & 0xffffff) << 32)
+      when 48 then prefix_int | (((ipv4_int >> 16) & 0xffff) << 64) | ((ipv4_int & 0xffff) << 40)
+      when 40 then prefix_int | (((ipv4_int >> 8) & 0xffffff) << 64) | ((ipv4_int & 0xff) << 48)
+      when 32 then prefix_int | (ipv4_int << 64)
+      end
+
+      new(ipv6_int)
+    end
+
     def initialize(int)
       @int = int
+    end
+
+    def to_ipaddr
+      IPAddr.new(@int, Socket::AF_INET6)
     end
 
     def u_octet_zero?
