@@ -37,6 +37,7 @@ class HTTPClient
 
     @resolver = Resolv::DNS.new(nameserver_port: [NAMESERVER], raise_timeout_errors: true)
     @nat64_discovery = NAT64PrefixDiscovery.new(@resolver)
+    @name_resolution_status = NameResolutionStatus.new
     @connection_planner = ConnectionPlanner.new(origin_port: @port, ipv6_address_available: ipv6_address_available?)
     @network_query_result_channel = NetworkQueryResultChannel.new
     @network_query_threads = []
@@ -139,7 +140,31 @@ class HTTPClient
             resolve_hostname_asynchronously!(A_TYPE, hostname)
           end
         end
+
+        # (実装判断)
+        # タイムアウトなどで応答を受け取れなかった場合もResolution Delayの判定上は完了とする
+        # 否定応答としては保存しない
+        if result.type == HTTPS_TYPE && !@network_query_result_channel.https_pending?
+          # (実装判断) AliasModeの追跡上限に達した場合もHTTPSの待機を終える
+          @name_resolution_status.mark_resolved(HTTPS_TYPE)
+        elsif address_record_type?(result.type)
+          @name_resolution_status.mark_resolved(result.type)
+        end
+
+        # draft-05 4.2.1 (対応する実回答が届くまでは利用可能なヒントも肯定応答として扱う)
+        if !@name_resolution_status.resolved?(AAAA_TYPE) && @connection_planner.ipv6_address_hints?
+          @name_resolution_status.mark_resolved(AAAA_TYPE)
+        end
+
+        # (実装判断) IPv4送信元がない場合、PREF64取得後にA問い合わせとIPv4ヒントを同時に有効にする
+        if queryable_record_types.include?(A_TYPE) &&
+            !@name_resolution_status.resolved?(A_TYPE) &&
+            @connection_planner.ipv4_address_hints?
+          @name_resolution_status.mark_resolved(A_TYPE)
+        end
       end
+
+      @network_query_result_channel.close_if_done
     end
   ensure
     @network_query_threads.each(&:exit)
@@ -254,6 +279,24 @@ class HTTPClient
     remaining.negative? ? 0 : remaining
   end
 
+  # (実装判断)
+  # draft-05 4.2では複数のホストを名前解決する場合、
+  # どのホストの応答をもって優先アドレスファミリの応答を取得したとみなすかは明記されていないため
+  # いずれかのホストの応答を取得したことをもって優先アドレスファミリの応答を取得したとみなす
+  class NameResolutionStatus
+    def initialize
+      @resolved_types = Set.new
+    end
+
+    def mark_resolved(type)
+      @resolved_types << type
+    end
+
+    def resolved?(type)
+      @resolved_types.include?(type)
+    end
+  end
+
   class NetworkQueryResultChannel
     HOSTNAME_RESOLUTION_QUEUE_UPDATED = 1
 
@@ -303,6 +346,10 @@ class HTTPClient
       @pending_counts.any? { |_, count| count.positive? }
     end
 
+    def https_pending?
+      @pending_counts[HTTPClient::HTTPS_TYPE].positive?
+    end
+
     def hostname_resolution_pending?
       @pending_counts.any? { |type, count| type != HTTPClient::NAT64_PREFIX_RESULT && count.positive? }
     end
@@ -326,6 +373,11 @@ class HTTPClient
       end
     end
 
+    def close_if_done
+      return if @notifier.nil?
+      close_all unless pending?
+    end
+
     def close_all
       @rpipe.close
       @notifier = nil
@@ -335,7 +387,7 @@ class HTTPClient
 
   class ConnectionPlanner
     class ConnectionPlan
-      attr_reader :rr, :port, :ctx
+      attr_reader :rr, :port, :ctx, :ipv6_address_hints, :ipv4_address_hints
 
       def initialize(rr:, port:, ctx:, ipv6_address_hints:, ipv4_address_hints:)
         @rr = rr
@@ -410,6 +462,14 @@ class HTTPClient
         ipv6_address_hints: [],
         ipv4_address_hints: [],
       )
+    end
+
+    def ipv6_address_hints?
+      @connection_plans.each_value.any? { |plan| plan.ipv6_address_hints.any? }
+    end
+
+    def ipv4_address_hints?
+      @connection_plans.each_value.any? { |plan| plan.ipv4_address_hints.any? }
     end
 
     def target_hostnames
