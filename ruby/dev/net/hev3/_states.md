@@ -14,6 +14,15 @@ loop do
       NAT64再試行候補を選択する
       IPv4アドレスからIPv6アドレスを合成する
     else
+      # 接続候補の有無を判定するときも同じ条件を使う
+      各接続Planのレコード種別（AAAA、A）ごとに do
+        if 対象ホストの該当レコード種別の名前解決に成功している
+          名前解決結果を使用する（空の応答でもヒントは使用しない）
+        else
+          そのPlanの該当レコード種別に対応する利用可能なアドレスヒントを使用する
+        end
+      end
+
       優先順位に従って未選択の接続候補を選択する
       選択済みとして記録する
     end
@@ -237,86 +246,53 @@ loop do
       when HTTPS
         if 名前解決に失敗した
           エラーを記録する
-        end
-
-        if AliasModeレコードが存在する
-          AliasModeレコードを1つ選択する
+        elsif AliasModeレコードが存在する
+          AliasModeレコードをランダムに1つ選択する
           リダイレクト回数を増やす
+
+          if リダイレクト回数が上限以内である
+            選択したAliasModeレコードのTargetNameに対するHTTPS問い合わせを開始する
+          end
         else
-          利用可能なServiceModeレコードを抽出する
-        end
+          ServiceModeレコードごとに do
+            Plan生成時にmandatoryパラメータとALPNを検証する
 
-        if AliasModeのリダイレクトを経験している
-           かつ HTTPSの名前解決に成功した
-           かつ 今回の応答にAliasModeレコードが存在しない
+            if レコードが利用可能
+              ポートとアドレスヒントを保持するServiceModeのPlanを生成する
+              TargetNameが`.`なら今回の問い合わせ先、それ以外ならTargetNameを対象ホストとする
 
-          AliasModeのフォールバック先を決定する
+              if 対応するServiceModeのPlanが存在しない
+                ServiceModeのPlanを追加する
+              end
+            end
+          end
+
+          if AliasModeのリダイレクトを経験している
+            今回の問い合わせ先をAliasModeのフォールバック先とする
+
+            # HTTPS応答が空でも追加のA/AAAA問い合わせの対象にする
+            if 対応するフォールバックPlanが存在しない
+              AliasModeのフォールバックPlanを追加する
+            end
+          end
         end
 
       when AAAA, A
         if 名前解決に成功した
-          対象ホストの名前解決結果を保存する
+          対象ホストの名前解決結果をレコード種別ごとに保存する
+
+          if 対象ホストがオリジンである
+             かつ オリジンのフォールバックPlanが存在しない
+            オリジンのフォールバックPlanを追加する
+          end
         else
           エラーを記録する
         end
       end
 
-      # --- 接続Planの追加・削除 ---
-
-      if 利用可能なServiceModeレコードが存在する
-        ServiceModeレコードごとに do
-
-          if 対象ホストがオリジンではない
-             かつ 対象ホストがAliasModeのフォールバック先ではない
-             かつ 対応するフォールバックPlanが存在する
-
-            フォールバックPlanを削除する
-          end
-
-          if 対応するServiceModeのPlanが存在しない
-            ServiceModeのPlanを追加する
-          end
-        end
-      end
-
-      if オリジンのAもしくはAAAAの名前解決結果が存在する
-         かつ オリジンのフォールバックPlanが存在しない
-        オリジンのフォールバックPlanを追加する
-      end
-
-      if AもしくはAAAAの名前解決結果が存在する
-         かつ 対象ホストの接続Planが存在しない
-        フォールバックPlanを追加する
-      end
-
-      if AliasModeのフォールバック先が存在する
-         かつ リダイレクト先のHTTPS応答が空ではない
-         かつ 対応するフォールバックPlanが存在しない
-        AliasModeのフォールバックPlanを追加する
-      end
-
-      # --- アドレスヒントの管理 ---
-
-      対象の接続Planごとに do
-
-        if 対象ホストのAAAAレコードの名前解決結果を取得済み
-
-          IPv6アドレスヒントを削除する
-        end
-
-        if 対象ホストのAレコードの名前解決結果を取得済み
-
-          IPv4アドレスヒントを削除する
-        end
-      end
-
       # --- 追加の名前解決 ---
 
-      if 未処理のAliasModeレコードが存在する
-         かつ リダイレクト回数が上限以内である
-        AliasModeのTargetNameに対するHTTPS問い合わせを開始する
-      end
-
+      # オリジン以外は登録済みの接続Planから対象ホストを優先順に列挙する
       名前解決対象のホストごとに do
 
         if AAAAレコードの問い合わせが有効である

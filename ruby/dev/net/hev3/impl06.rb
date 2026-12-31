@@ -22,6 +22,7 @@ class HTTPClient
   HTTP_PORT = 8080
   RESOLUTION_DELAY = 0.025
   CONNECTION_ATTEMPT_DELAY = 0.25
+  MAX_ALIAS_REDIRECTS = 8
 
   def self.run(**options)
     self.new(**options).run
@@ -36,45 +37,160 @@ class HTTPClient
 
     @resolver = Resolv::DNS.new(nameserver_port: [NAMESERVER], raise_timeout_errors: true)
     @nat64_discovery = NAT64PrefixDiscovery.new(@resolver)
+    @name_resolution_status = NameResolutionStatus.new
+    @connection_planner = ConnectionPlanner.new(
+      origin_port: @port,
+      ipv6_address_available: ipv6_address_available?,
+      ipv4_address_available: ipv4_address_available?,
+    )
     @network_query_result_channel = NetworkQueryResultChannel.new
     @network_query_threads = []
+    @resolution_delay_expires_at = nil
   end
 
   def run
     if ipv6_address_available?
+      # (実装判断)
+      # IPv4経路がない場合はPREF64を取得してアドレス合成する (MUST) 、
+      # かつRAからPREF64を得られない場合はDNSによる検出を行う (SHOULD) 、
+      # なんだけどRAからPREF64を得る手段がないのでこうなる
       resolve_nat64_prefix_asynchronously!
     else
       puts "[DEBUG] Skipping PREF64 discovery: no IPv6 source address available" if DEBUG
     end
 
+    queryable_record_types = initial_record_types
+
+    queryable_record_types.each do |type|
+      resolve_hostname_asynchronously!(type)
+    end
+
     count = 0 if DEBUG
     last_error = nil
+    alias_redirect_count = 0
+    resolution_delay_elapsed = false
 
     loop do
       count += 1 if DEBUG
 
       break unless @network_query_result_channel.pending?
 
-      ends_at = Float::INFINITY # TEMP
+      ends_at = @resolution_delay_expires_at || Float::INFINITY
       timeout = second_to_timeout(current_clock_time, ends_at)
 
       puts "[DEBUG] #{count}: ** Start to wait **" if DEBUG
       puts "[DEBUG] #{count}: IO.select(#{@network_query_result_channel.notifier}, nil, nil, #{timeout.inspect})" if DEBUG
-      IO.select(
+      readable_fds, = IO.select(
         @network_query_result_channel.notifier,
         nil,
         nil,
         timeout
       )
 
+      now = current_clock_time
+      if expired?(now, @resolution_delay_expires_at)
+        puts "[DEBUG] #{count}: Resolution Delay expired" if DEBUG
+        @resolution_delay_expires_at = nil
+        resolution_delay_elapsed = true
+      end
+
+      next unless readable_fds
+
       while (result = @network_query_result_channel.get)
         raise result.error if result.unexpected_error?
 
-        case result.type
-        when NAT64_PREFIX_RESULT
+        case
+        when result.type == NAT64_PREFIX_RESULT # PREF64
           prefix = result.success? ? result.records.first : nil
           puts "[DEBUG] #{count}: PREF64 #{prefix || 'not found'}" if DEBUG
+
+          if prefix
+            @connection_planner.apply_nat64_prefix!(prefix)
+            queryable_record_types << A_TYPE unless queryable_record_types.include?(A_TYPE)
+          else
+            @connection_planner.discard_nat64_retries
+          end
+
           @nat64_discovery.complete!(prefix)
+        when result.type == HTTPS_TYPE # HTTPS
+          if !result.success?
+            last_error = result.error
+          elsif (alias_record = result.records.select(&:alias_mode?).sample) # AliasMode
+            alias_redirect_count += 1
+
+            if alias_redirect_count <= MAX_ALIAS_REDIRECTS
+              resolve_hostname_asynchronously!(HTTPS_TYPE, alias_record.target.to_s)
+            end
+          else # ServiceMode
+            result.records.each do |rr|
+              plan = @connection_planner.build_service_plan(rr)
+              next unless plan
+
+              target_name = plan.rr.target.to_s
+              hostname = target_name.empty? ? result.hostname : target_name
+              @connection_planner.add_service_plan(hostname, plan)
+            end
+
+            if alias_redirect_count.positive?
+              @connection_planner.alias_fallback_hostname = result.hostname
+              @connection_planner.add_fallback_plan(result.hostname)
+            end
+          end
+        when address_record_type?(result.type) # A/AAAA
+          if result.success?
+            addresses = result.records.map(&:address)
+            @connection_planner.store_resolved_addresses(result.hostname, result.type, addresses)
+
+            if result.hostname == HOST
+              @connection_planner.add_fallback_plan(result.hostname)
+            end
+          else
+            last_error = result.error
+          end
+        end
+
+        @connection_planner.target_hostnames.each do |hostname|
+          if queryable_record_types.include?(AAAA_TYPE) && !@connection_planner.queried?(hostname, AAAA_TYPE)
+            resolve_hostname_asynchronously!(AAAA_TYPE, hostname)
+          end
+
+          if queryable_record_types.include?(A_TYPE) && !@connection_planner.queried?(hostname, A_TYPE)
+            resolve_hostname_asynchronously!(A_TYPE, hostname)
+          end
+        end
+
+        # (実装判断)
+        # タイムアウトなどで応答を受け取れなかった場合もResolution Delayの判定上は完了とする
+        # 否定応答としては保存しない
+        if result.type == HTTPS_TYPE && !@network_query_result_channel.https_pending?
+          # (実装判断) AliasModeの追跡上限に達した場合もHTTPSの待機を終える
+          @name_resolution_status.mark_resolved(HTTPS_TYPE)
+        elsif address_record_type?(result.type)
+          @name_resolution_status.mark_resolved(result.type)
+        end
+
+        # draft-05 4.2.1 (対応する実回答が届くまでは利用可能なヒントも肯定応答として扱う)
+        if !@name_resolution_status.resolved?(AAAA_TYPE) && @connection_planner.ipv6_address_hints?
+          @name_resolution_status.mark_resolved(AAAA_TYPE)
+        end
+
+        # (実装判断) IPv4送信元がない場合、PREF64取得後にA問い合わせとIPv4ヒントを同時に有効にする
+        if !@name_resolution_status.resolved?(A_TYPE) && @connection_planner.ipv4_address_hints?
+          @name_resolution_status.mark_resolved(A_TYPE)
+        end
+      end
+
+      @network_query_result_channel.close_if_done
+
+      if @connection_planner.connection_target_available?
+        if @name_resolution_status.resolved?(HTTPS_TYPE) &&
+           @name_resolution_status.resolved?(@connection_planner.preferred_type)
+          puts "[DEBUG] #{count}: Ready to start connecting" if DEBUG
+          @resolution_delay_expires_at = nil
+        elsif @resolution_delay_expires_at.nil? && !resolution_delay_elapsed
+          # (実装判断) 満了後に別の問い合わせ結果が届いても、初回接続の待ち時間を延ばさない。
+          puts "[DEBUG] #{count}: Resolution Delay is ready" if DEBUG
+          @resolution_delay_expires_at = now + RESOLUTION_DELAY
         end
       end
     end
@@ -84,7 +200,47 @@ class HTTPClient
     @network_query_result_channel.close_all
   end
 
+  def resolve_hostname_asynchronously!(type, hostname = HOST)
+    @connection_planner.mark_queried(hostname, type) if address_record_type?(type)
+
+    query_asynchronously!(type, hostname) do
+      if hostname == HOST && address_record_type?(type)
+        # (実装判断)
+        # 仕様にnsswitch.confについての記述がないので、
+        # ServiceModeで取得したホスト名の名前解決はDNSに問い合わせていいんじゃないかと思っている
+        initial_getresources(type) # => HTTPClient#initial_getresources
+      else
+        @resolver.getresources(hostname, type)
+      end
+    end
+  end
+
   private
+
+  # HTTPClient#initial_getresources
+  def initial_getresources(type)
+    family = type == AAAA_TYPE ? Socket::AF_INET6 : Socket::AF_INET
+
+    Addrinfo.getaddrinfo(HOST, @port, family, :STREAM).filter_map {
+      type.new(it.ip_address) if !it.ipv6_linklocal?
+    }.uniq
+  end
+
+  def address_record_type?(type)
+    [AAAA_TYPE, A_TYPE].include?(type)
+  end
+
+  def initial_record_types
+    if ipv6_address_available? && ipv4_address_available?
+      [HTTPS_TYPE, AAAA_TYPE, A_TYPE]
+    elsif ipv6_address_available?
+      [HTTPS_TYPE, AAAA_TYPE]
+    elsif ipv4_address_available?
+      [HTTPS_TYPE, A_TYPE]
+    else
+      raise "no available IP addresses"
+    end
+  end
 
   def ipv4_address_available?
     if @ipv4_address_available.nil?
@@ -102,6 +258,8 @@ class HTTPClient
     end
   end
 
+  # (実装判断)
+  # デフォルト経路の有無を送信元アドレス候補の有無で代用する
   def available_address_families
     @available_address_families ||= Socket.getifaddrs.filter_map { |ifaddr|
       next if (ifaddr.flags & Socket::IFF_UP).zero?
@@ -149,6 +307,28 @@ class HTTPClient
 
     remaining = (ends_at - started_at)
     remaining.negative? ? 0 : remaining
+  end
+
+  def expired?(started_at, ends_at)
+    second_to_timeout(started_at, ends_at)&.zero?
+  end
+
+  # (実装判断)
+  # draft-05 4.2では複数のホストを名前解決する場合、
+  # どのホストの応答をもって優先アドレスファミリの応答を取得したとみなすかは明記されていないため
+  # いずれかのホストの応答を取得したことをもって優先アドレスファミリの応答を取得したとみなす
+  class NameResolutionStatus
+    def initialize
+      @resolved_types = Set.new
+    end
+
+    def mark_resolved(type)
+      @resolved_types << type
+    end
+
+    def resolved?(type)
+      @resolved_types.include?(type)
+    end
   end
 
   class NetworkQueryResultChannel
@@ -200,6 +380,10 @@ class HTTPClient
       @pending_counts.any? { |_, count| count.positive? }
     end
 
+    def https_pending?
+      @pending_counts[HTTPClient::HTTPS_TYPE].positive?
+    end
+
     def hostname_resolution_pending?
       @pending_counts.any? { |type, count| type != HTTPClient::NAT64_PREFIX_RESULT && count.positive? }
     end
@@ -223,10 +407,339 @@ class HTTPClient
       end
     end
 
+    def close_if_done
+      return if @notifier.nil?
+      close_all unless pending?
+    end
+
     def close_all
       @rpipe.close
       @notifier = nil
       @wpipe.close
+    end
+  end
+
+  class AddressTranslator
+    # HEv3 draft-05 Section 8.3: these IPv4 ranges do not require NAT64 synthesis.
+    NAT64_SYNTHESIS_EXCLUDED_IPV4_RANGES = [
+      IPAddr.new("0.0.0.0/8"),
+      IPAddr.new("127.0.0.0/8"),
+      IPAddr.new("169.254.0.0/16"),
+      IPAddr.new("255.255.255.255/32"),
+    ].freeze
+
+    attr_reader :nat64_prefix
+
+    def initialize
+      @nat64_prefix = nil
+      @synthesized_addresses = {}
+      @desynthesized_addresses = {}
+    end
+
+    def nat64_prefix=(prefix)
+      return if prefix == @nat64_prefix
+
+      @nat64_prefix = prefix
+      @synthesized_addresses.clear
+      @desynthesized_addresses.clear
+    end
+
+    def synthesize(address)
+      @synthesized_addresses[address] ||= begin
+        ipv4_int = IPAddr.new_ntoh(address.address).to_i
+        AddrInt.synthesize(ipv4_int, @nat64_prefix).to_ipaddr
+      end
+    end
+
+    def desynthesize(address)
+      return address unless @nat64_prefix
+      return address if address.is_a?(Resolv::IPv4)
+
+      @desynthesized_addresses[address] ||= desynthesize_ipv6(address)
+    end
+
+    def same_endpoint?(a, b)
+      a == b || desynthesize(a) == desynthesize(b)
+    end
+
+    def synthesis_excluded?(address)
+      ipv4_address = IPAddr.new(address.to_s)
+      NAT64_SYNTHESIS_EXCLUDED_IPV4_RANGES.any? { it.include?(ipv4_address) }
+    end
+
+    private
+
+    def desynthesize_ipv6(address)
+      ipv6_address = IPAddr.new_ntoh(address.address)
+      prefix = IPAddr.new(@nat64_prefix)
+      prefix_len = prefix.prefix
+      return address unless prefix.ipv6? && NAT64_PREFIX_LENGTHS.include?(prefix_len)
+      return address unless prefix.include?(ipv6_address)
+
+      addr_int = AddrInt.new(ipv6_address.to_i)
+      return address unless addr_int.u_octet_zero?
+
+      # RFC 6052 Section 2.2: ignore suffix bits when extracting IPv4.
+      ipv4_address = IPAddr.new(addr_int.embedded_ipv4(prefix_len), Socket::AF_INET)
+      Resolv::IPv4.create(ipv4_address.to_s)
+    end
+  end
+
+  class ConnectionPlanner
+    class ConnectionPlan
+      attr_reader :rr, :port, :ctx
+
+      def initialize(rr:, port:, ctx:, address_translator:, ipv6_address_hints:, ipv4_address_hints:, ipv4_address_available:)
+        @rr = rr
+        @port = port
+        @ctx = ctx
+        @address_translator = address_translator
+        @ipv6_address_hints = ipv6_address_hints
+        @ipv4_address_hints = ipv4_address_hints
+        @ipv4_address_available = ipv4_address_available
+        @selected_endpoints = []
+      end
+
+      def ipv6_address_hints
+        @ipv6_address_hints
+      end
+
+      def ipv4_address_hints
+        if @ipv4_address_available || @address_translator.nat64_prefix
+          @ipv4_address_hints
+        else
+          []
+        end
+      end
+
+      def next_endpoint(family, resolved)
+        address = unselected_endpoint(family, resolved)
+        return unless address
+
+        @selected_endpoints << address
+        address
+      end
+
+      def last_family
+        return if @selected_endpoints.empty?
+
+        case @address_translator.desynthesize(@selected_endpoints.last)
+        when Resolv::IPv4 then Socket::AF_INET
+        when Resolv::IPv6 then Socket::AF_INET6
+        end
+      end
+
+      def endpoint_available?(family, resolved)
+        !!unselected_endpoint(family, resolved)
+      end
+
+      def selected_endpoint?(address)
+        @selected_endpoints.any? { @address_translator.same_endpoint?(it, address) }
+      end
+
+      def selected_exact_endpoint?(address)
+        @selected_endpoints.include?(address)
+      end
+
+      private
+
+      def unselected_endpoint(family, resolved)
+        address_class = family == Socket::AF_INET6 ? Resolv::IPv6 : Resolv::IPv4
+
+        [AAAA_TYPE, A_TYPE].each do |record_type|
+          hints = (record_type == AAAA_TYPE) ? ipv6_address_hints : ipv4_address_hints
+          addresses = resolved.fetch(record_type, hints)
+
+          addresses.each do |original_address|
+            address = @address_translator.desynthesize(original_address)
+
+            next unless address.is_a?(address_class)
+            next if selected_endpoint?(address)
+            return address
+          end
+        end
+
+        nil
+      end
+    end
+
+    SUPPORTED_PROTOCOLS = ["h2", "http/1.1"].freeze
+    DEFAULT_ALPN = ["http/1.1"].freeze
+    # mandatory, alpn, no-default-alpn, port, ipv4hint, ipv6hint
+    SUPPORTED_SVC_PARAM_KEYS = [0, 1, 2, 3, 4, 6].freeze
+
+    attr_writer :alias_fallback_hostname
+
+    def initialize(origin_port:, ipv6_address_available:, ipv4_address_available:)
+      @origin_port = origin_port
+      @ipv6_address_available = ipv6_address_available
+      @ipv4_address_available = ipv4_address_available
+      @address_translator = AddressTranslator.new
+      @nat64_retries = []
+      @resolved_addresses = {}
+      @connection_plans = {}
+      @plan_order = {}
+      @alias_fallback_hostname = nil
+    end
+
+    def apply_nat64_prefix!(prefix)
+      return if prefix.nil? || prefix == @address_translator.nat64_prefix
+
+      @address_translator.nat64_prefix = prefix
+
+      discard_attempted_nat64_retries!
+    end
+
+    def queue_nat64_retry(target)
+      _plan, address = target
+      return if @address_translator.synthesis_excluded?(address)
+
+      @nat64_retries << target
+    end
+
+    def discard_nat64_retries
+      @nat64_retries.clear
+    end
+
+    def connection_target_available?
+      return true if @address_translator.nat64_prefix && @nat64_retries.any?
+
+      @connection_plans.any? { |(hostname, _priority, _https_rr), plan|
+        resolved = fetch_resolved_addresses(hostname)
+        [Socket::AF_INET6, Socket::AF_INET].any? { |family| plan.endpoint_available?(family, resolved) }
+      }
+    end
+
+    def preferred_type
+      @ipv6_address_available ? AAAA_TYPE : A_TYPE
+    end
+
+    def queried?(hostname, type)
+      @resolved_addresses.fetch(hostname, {}).key?(type)
+    end
+
+    def mark_queried(hostname, type)
+      @resolved_addresses[hostname] ||= {}
+      @resolved_addresses[hostname][type] ||= nil
+    end
+
+    def fetch_resolved_addresses(hostname)
+      @resolved_addresses.fetch(hostname, {}).compact
+    end
+
+    def store_resolved_addresses(hostname, type, addresses)
+      @resolved_addresses[hostname] ||= {}
+      @resolved_addresses[hostname][type] = addresses.uniq
+    end
+
+    def build_service_plan(rr)
+      return unless mandatory_params_supported?(rr)
+      return if extract_alpn_protocols_from_rr(rr).empty?
+
+      ipv6_hint_addresses = @ipv6_address_available && rr.params[6]&.addresses || []
+      ipv4_hint_addresses = rr.params[4]&.addresses || []
+
+      ConnectionPlan.new(
+        rr: rr,
+        port: rr.params[3]&.port || @origin_port,
+        ctx: build_ssl_context,
+        address_translator: @address_translator,
+        ipv6_address_hints: ipv6_hint_addresses.uniq,
+        ipv4_address_hints: ipv4_hint_addresses.uniq,
+        ipv4_address_available: @ipv4_address_available,
+      )
+    end
+
+    def add_service_plan(hostname, plan)
+      service_plan_key = [hostname, plan.rr.priority, plan.rr]
+      @connection_plans[service_plan_key] ||= plan
+    end
+
+    def add_fallback_plan(hostname)
+      key = [hostname, Float::INFINITY]
+      @connection_plans[key] ||= ConnectionPlan.new(
+        rr: nil,
+        port: @origin_port,
+        ctx: build_ssl_context,
+        address_translator: @address_translator,
+        ipv6_address_hints: [],
+        ipv4_address_hints: [],
+        ipv4_address_available: @ipv4_address_available,
+      )
+    end
+
+    def ipv6_address_hints?
+      @connection_plans.each_value.any? { |plan| plan.ipv6_address_hints.any? }
+    end
+
+    def ipv4_address_hints?
+      @connection_plans.each_value.any? { |plan| plan.ipv4_address_hints.any? }
+    end
+
+    def target_hostnames
+      # オリジンのPlanが登録される前にPREF64を取得する場合もある
+      ordered_plans.map { |(hostname, _priority, _https_rr), _plan| hostname } | [HOST]
+    end
+
+    private
+
+    # Skip a retry only if this plan already selected the synthesized IPv6 address.
+    def discard_attempted_nat64_retries!
+      @nat64_retries.delete_if do |plan, address|
+        synthesized_address = Resolv::IPv6.create(@address_translator.synthesize(address).to_s)
+        plan.selected_exact_endpoint?(synthesized_address)
+      end
+    end
+
+    def ordered_plans
+      @connection_plans.sort_by { |(hostname, priority, _), plan|
+        group =
+          if    plan.rr then 0
+          elsif hostname == @alias_fallback_hostname then 1
+          else  2
+          end
+
+        @plan_order[plan] ||= rand
+        [group, priority, @plan_order[plan]]
+      }
+    end
+
+    def build_ssl_context
+      ctx = ::OpenSSL::SSL::SSLContext.new
+      ctx.set_params
+      ctx.alpn_protocols = SUPPORTED_PROTOCOLS
+      ctx
+    end
+
+    def mandatory_params_supported?(rr)
+      mandatory = rr.params[0]
+      return true unless mandatory
+
+      keys = mandatory.keys
+      return false if keys.empty?
+      return false if keys.include?(0)
+      return false unless keys == keys.sort.uniq
+
+      keys.all? { SUPPORTED_SVC_PARAM_KEYS.include?(it) && !rr.params[it].nil? }
+    end
+
+    def extract_alpn_protocols_from_rr(rr)
+      alpn_param = rr.params[1]&.protocol_ids
+      no_default_alpn = rr.params[2]
+
+      return [] if no_default_alpn && alpn_param.nil?
+      return [] if alpn_param&.empty?
+
+      svcb_alpn_set =
+        if alpn_param.nil?
+          DEFAULT_ALPN
+        elsif no_default_alpn
+          alpn_param
+        else
+          (alpn_param + DEFAULT_ALPN).uniq
+        end
+
+      svcb_alpn_set & SUPPORTED_PROTOCOLS
     end
   end
 
@@ -294,8 +807,29 @@ class HTTPClient
   end
 
   class AddrInt
+    def self.synthesize(ipv4_int, nat64_prefix_str)
+      prefix_addr, prefix_len_str = nat64_prefix_str.split("/")
+      prefix_len = prefix_len_str.to_i
+      prefix_int = IPAddr.new(prefix_addr).to_i
+
+      ipv6_int = case prefix_len
+      when 96 then prefix_int | ipv4_int
+      when 64 then prefix_int | (ipv4_int << 24)
+      when 56 then prefix_int | (((ipv4_int >> 24) & 0xff) << 64) | ((ipv4_int & 0xffffff) << 32)
+      when 48 then prefix_int | (((ipv4_int >> 16) & 0xffff) << 64) | ((ipv4_int & 0xffff) << 40)
+      when 40 then prefix_int | (((ipv4_int >> 8) & 0xffffff) << 64) | ((ipv4_int & 0xff) << 48)
+      when 32 then prefix_int | (ipv4_int << 64)
+      end
+
+      new(ipv6_int)
+    end
+
     def initialize(int)
       @int = int
+    end
+
+    def to_ipaddr
+      IPAddr.new(@int, Socket::AF_INET6)
     end
 
     def u_octet_zero?
