@@ -305,6 +305,44 @@ class HTTPClient
     @network_query_threads.push(thread)
   end
 
+  def close_socket(socket)
+    socket.close if socket && !socket.closed?
+  rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+    # Continue cleanup without replacing the original connection/request error.
+    nil
+  end
+
+  def nonblocking_connect_with_tls(tcp_socket, ctx)
+    ssl_socket = OpenSSL::SSL::SSLSocket.new(tcp_socket, ctx)
+    ssl_socket.sync_close = true
+    # RFC 9460 Section 9.4: SNI identifies the origin, not the TargetName.
+    ssl_socket.hostname = HOST
+
+    advance_tls_handshake(ssl_socket)
+  rescue OpenSSL::SSL::SSLError, SystemCallError => e
+    close_socket(ssl_socket)
+    close_socket(tcp_socket)
+    e
+  end
+
+  # Return nil on success or IO wait, and the exception on failure.
+  def advance_tls_handshake(ssl_socket)
+    ssl_socket.connect_nonblock
+    @tls_handshaking_sockets.delete(ssl_socket)
+    @tls_connected_socket = ssl_socket
+    nil
+  rescue IO::WaitReadable
+    @tls_handshaking_sockets[ssl_socket] = :read
+    nil
+  rescue IO::WaitWritable
+    @tls_handshaking_sockets[ssl_socket] = :write
+    nil
+  rescue OpenSSL::SSL::SSLError, SystemCallError => e
+    @tls_handshaking_sockets.delete(ssl_socket)
+    close_socket(ssl_socket)
+    e
+  end
+
   def current_clock_time
     Process.clock_gettime(Process::CLOCK_MONOTONIC)
   end
