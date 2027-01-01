@@ -45,11 +45,21 @@ class HTTPClient
     )
     @network_query_result_channel = NetworkQueryResultChannel.new
     @network_query_threads = []
+
+    @tcp_connecting_sockets = {}  # { TCPSocket => [SSLContext, Addrinfo], ... }
+    @tls_handshaking_sockets = {} # { SSLSocket => :read / :write, ... }
+
+    @tcp_connected_socket = nil
+    @tls_connected_socket = nil
+
+    @first_connection_attempted = false
     @resolution_delay_expires_at = nil
     @connection_attempt_delay_expires_at = nil
   end
 
   def run
+    now = current_clock_time
+
     if ipv6_address_available?
       # (実装判断)
       # IPv4経路がない場合はPREF64を取得してアドレス合成する (MUST) 、
@@ -77,7 +87,45 @@ class HTTPClient
       if !@resolution_delay_expires_at &&
           !@connection_attempt_delay_expires_at &&
           (target = @connection_planner.next_connection_target)
-        # WIP
+
+        @first_connection_attempted = true
+        plan, address = target
+        addrinfo = Addrinfo.tcp(address.to_s, plan.port)
+        socket = Socket.new(addrinfo.afamily, Socket::SOCK_STREAM)
+
+        begin
+          socket.connect_nonblock(addrinfo)
+
+          if @use_ssl
+            if (error = nonblocking_connect_with_tls(socket, plan.ctx))
+              last_error = error
+              next
+            end
+
+            break if @tls_connected_socket
+
+            @connection_attempt_delay_expires_at = now + CONNECTION_ATTEMPT_DELAY
+          else
+            @tcp_connected_socket = socket
+            break
+          end
+        rescue IO::WaitWritable
+          @connection_attempt_delay_expires_at = now + CONNECTION_ATTEMPT_DELAY
+          @tcp_connecting_sockets[socket] = [plan.ctx, addrinfo]
+        rescue SystemCallError => e
+          socket.close
+          last_error = e
+
+          if e.is_a?(Errno::ENETUNREACH) &&
+              addrinfo.ipv4? &&
+              (@nat64_discovery.pending? || @nat64_discovery.prefix)
+            @connection_planner.queue_nat64_retry(target)
+          end
+
+          # この時点で待機対象のIOがない場合無期限に待機する可能性があるため、
+          # 未試行の候補がある場合は待機せずに次のエンドポイントを試す
+          next if @connection_planner.connection_target_available?
+        end
       end
 
       break unless @network_query_result_channel.pending?
@@ -194,7 +242,7 @@ class HTTPClient
            @name_resolution_status.resolved?(@connection_planner.preferred_type)
           puts "[DEBUG] #{count}: Ready to start connecting" if DEBUG
           @resolution_delay_expires_at = nil
-        elsif @resolution_delay_expires_at.nil? && !resolution_delay_elapsed
+        elsif @resolution_delay_expires_at.nil? && !@first_connection_attempted && !resolution_delay_elapsed
           # (実装判断) 満了後に別の問い合わせ結果が届いても、初回接続の待ち時間を延ばさない。
           puts "[DEBUG] #{count}: Resolution Delay is ready" if DEBUG
           @resolution_delay_expires_at = now + RESOLUTION_DELAY
@@ -202,6 +250,10 @@ class HTTPClient
       end
     end
   ensure
+    @tcp_connecting_sockets.each_key { |socket| close_socket(socket) }
+    @tls_handshaking_sockets.each_key { |socket| close_socket(socket) }
+    close_socket(@tls_connected_socket)
+    close_socket(@tcp_connected_socket)
     @network_query_threads.each(&:exit)
     @network_query_threads.each(&:join)
     @network_query_result_channel.close_all
