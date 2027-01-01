@@ -217,7 +217,6 @@ class HTTPClient
         # タイムアウトなどで応答を受け取れなかった場合もResolution Delayの判定上は完了とする
         # 否定応答としては保存しない
         if result.type == HTTPS_TYPE && !@network_query_result_channel.https_pending?
-          # (実装判断) AliasModeの追跡上限に達した場合もHTTPSの待機を終える
           @name_resolution_status.mark_resolved(HTTPS_TYPE)
         elsif address_record_type?(result.type)
           @name_resolution_status.mark_resolved(result.type)
@@ -318,6 +317,7 @@ class HTTPClient
 
   # (実装判断)
   # デフォルト経路の有無を送信元アドレス候補の有無で代用する
+  # (Rubyレベルでデフォルトゲートウェイを取得する手段がないため)
   def available_address_families
     @available_address_families ||= Socket.getifaddrs.filter_map { |ifaddr|
       next if (ifaddr.flags & Socket::IFF_UP).zero?
