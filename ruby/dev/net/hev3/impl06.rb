@@ -52,7 +52,9 @@ class HTTPClient
     @tcp_connected_socket = nil
     @tls_connected_socket = nil
 
-    @first_connection_attempted = false
+    # Resolution Delayの超過後、初回接続試行の開始前に別の名前解決結果を処理する場合がある
+    # この際Resolution Delayを再設定しないよう、過去に一回以上設定済みかどうかを記録する
+    @resolution_delay_already_set = false
     @resolution_delay_expires_at = nil
     @connection_attempt_delay_expires_at = nil
   end
@@ -79,7 +81,6 @@ class HTTPClient
     count = 0 if DEBUG
     last_error = nil
     alias_redirect_count = 0
-    resolution_delay_elapsed = false
 
     loop do
       count += 1 if DEBUG
@@ -88,7 +89,6 @@ class HTTPClient
           !@connection_attempt_delay_expires_at &&
           (target = @connection_planner.next_connection_target)
 
-        @first_connection_attempted = true
         plan, address = target
         addrinfo = Addrinfo.tcp(address.to_s, plan.port)
         socket = Socket.new(addrinfo.afamily, Socket::SOCK_STREAM)
@@ -146,7 +146,6 @@ class HTTPClient
       if expired?(now, @resolution_delay_expires_at)
         puts "[DEBUG] #{count}: Resolution Delay expired" if DEBUG
         @resolution_delay_expires_at = nil
-        resolution_delay_elapsed = true
       end
 
       next unless readable_fds
@@ -242,9 +241,9 @@ class HTTPClient
            @name_resolution_status.resolved?(@connection_planner.preferred_type)
           puts "[DEBUG] #{count}: Ready to start connecting" if DEBUG
           @resolution_delay_expires_at = nil
-        elsif @resolution_delay_expires_at.nil? && !@first_connection_attempted && !resolution_delay_elapsed
-          # (実装判断) 満了後に別の問い合わせ結果が届いても、初回接続の待ち時間を延ばさない。
+        elsif !@resolution_delay_already_set
           puts "[DEBUG] #{count}: Resolution Delay is ready" if DEBUG
+          @resolution_delay_already_set = true
           @resolution_delay_expires_at = now + RESOLUTION_DELAY
         end
       end

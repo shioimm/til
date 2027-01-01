@@ -338,11 +338,7 @@ loop do
       if HTTPSが解決済み
          かつ 優先アドレスファミリが解決済み
         Resolution Delayを解除する
-      elsif 選択可能な接続候補が存在する
-        かつ HTTPSもしくは優先アドレスファミリが未解決
-        かつ Resolution Delay中ではない
-        かつ 初回接続試行を開始していない
-
+      elsif Resolution Delayを一度も設定していない
         Resolution Delayを設定する
       end
     end
