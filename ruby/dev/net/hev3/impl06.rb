@@ -46,6 +46,7 @@ class HTTPClient
     @network_query_result_channel = NetworkQueryResultChannel.new
     @network_query_threads = []
     @resolution_delay_expires_at = nil
+    @connection_attempt_delay_expires_at = nil
   end
 
   def run
@@ -72,6 +73,12 @@ class HTTPClient
 
     loop do
       count += 1 if DEBUG
+
+      if !@resolution_delay_expires_at &&
+          !@connection_attempt_delay_expires_at &&
+          (target = @connection_planner.next_connection_target)
+        # WIP
+      end
 
       break unless @network_query_result_channel.pending?
 
@@ -296,6 +303,44 @@ class HTTPClient
 
     Thread.pass
     @network_query_threads.push(thread)
+  end
+
+  def close_socket(socket)
+    socket.close if socket && !socket.closed?
+  rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+    # Continue cleanup without replacing the original connection/request error.
+    nil
+  end
+
+  def nonblocking_connect_with_tls(tcp_socket, ctx)
+    ssl_socket = OpenSSL::SSL::SSLSocket.new(tcp_socket, ctx)
+    ssl_socket.sync_close = true
+    # RFC 9460 Section 9.4: SNI identifies the origin, not the TargetName.
+    ssl_socket.hostname = HOST
+
+    advance_tls_handshake(ssl_socket)
+  rescue OpenSSL::SSL::SSLError, SystemCallError => e
+    close_socket(ssl_socket)
+    close_socket(tcp_socket)
+    e
+  end
+
+  # Return nil on success or IO wait, and the exception on failure.
+  def advance_tls_handshake(ssl_socket)
+    ssl_socket.connect_nonblock
+    @tls_handshaking_sockets.delete(ssl_socket)
+    @tls_connected_socket = ssl_socket
+    nil
+  rescue IO::WaitReadable
+    @tls_handshaking_sockets[ssl_socket] = :read
+    nil
+  rescue IO::WaitWritable
+    @tls_handshaking_sockets[ssl_socket] = :write
+    nil
+  rescue OpenSSL::SSL::SSLError, SystemCallError => e
+    @tls_handshaking_sockets.delete(ssl_socket)
+    close_socket(ssl_socket)
+    e
   end
 
   def current_clock_time
@@ -563,6 +608,8 @@ class HTTPClient
       end
     end
 
+    PRIORITY_ON_V6 = [Socket::AF_INET6, Socket::AF_INET]
+    PRIORITY_ON_V4 = [Socket::AF_INET, Socket::AF_INET6]
     SUPPORTED_PROTOCOLS = ["h2", "http/1.1"].freeze
     DEFAULT_ALPN = ["http/1.1"].freeze
     # mandatory, alpn, no-default-alpn, port, ipv4hint, ipv6hint
@@ -599,6 +646,31 @@ class HTTPClient
 
     def discard_nat64_retries
       @nat64_retries.clear
+    end
+
+    def next_connection_target
+      # (実装判断)
+      # 先にIPv4経路を試して失敗 -> NAT64 prefixを取得して再試行できるようになったもの
+      # リストと無関係に接続試行することになるけど、
+      # NAT64 prefixを非同期で取得する仕様自体が実装判断なので実装上の事情に合わせている
+      # (NAT64 prefixを取得済みの場合は即時合成した方がいいかもしれないが検討中...)
+      if @address_translator.nat64_prefix && @nat64_retries.any?
+        plan, address = @nat64_retries.shift
+        return [plan, @address_translator.synthesize(address)]
+      end
+
+      ordered_plans.each do |(hostname, _priority, _https_rr), plan|
+        resolved = fetch_resolved_addresses(hostname)
+        precedences(plan.last_family).each do |family|
+          address = plan.next_endpoint(family, resolved)
+
+          next unless address
+
+          return [plan, address]
+        end
+      end
+
+      nil
     end
 
     def connection_target_available?
@@ -702,6 +774,14 @@ class HTTPClient
         @plan_order[plan] ||= rand
         [group, priority, @plan_order[plan]]
       }
+    end
+
+    def precedences(last_family)
+      if last_family == Socket::AF_INET6 then PRIORITY_ON_V4
+      elsif last_family == Socket::AF_INET then PRIORITY_ON_V6
+      elsif @ipv6_address_available then PRIORITY_ON_V6
+      else PRIORITY_ON_V4
+      end
     end
 
     def build_ssl_context
