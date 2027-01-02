@@ -178,13 +178,54 @@ class HTTPClient
       ssl_writable_sockets, tcp_writable_sockets = (writable_fds || []).partition {
         @tls_handshaking_sockets.key?(it)
       }
+
+      if tcp_writable_sockets.any?
+        while (writable_socket = tcp_writable_sockets.pop)
+          is_connected = (
+            sockopt = writable_socket.getsockopt(Socket::SOL_SOCKET, Socket::SO_ERROR)
+            sockopt.int.zero?
+          )
+
+          if is_connected
+            ctx, _ = @tcp_connecting_sockets.delete(writable_socket)
+
+            if @use_ssl
+              if (error = nonblocking_connect_with_tls(writable_socket, ctx))
+                last_error = error
+                @connection_attempt_delay_expires_at = nil
+              end
+
+              break if @tls_connected_socket
+            else
+              @tcp_connected_socket = writable_socket
+              break
+            end
+          else
+            _, failed_ai = @tcp_connecting_sockets.delete writable_socket
+            writable_socket.close
+            ip_address = failed_ai.ipv6? ? "[#{failed_ai.ip_address}]" : failed_ai.ip_address
+            last_error = SystemCallError.new("connect(2) for #{ip_address}:#{failed_ai.ip_port}", sockopt.int)
+
+            if tcp_writable_sockets.any? || @tcp_connecting_sockets.any? || @tls_handshaking_sockets.any?
+              # Try other writable socket
+            elsif @connection_planner.connection_target_available? || @network_query_result_channel.pending?
+              @connection_attempt_delay_expires_at = nil
+            else
+              raise last_error
+            end
+          end
+        end
+      end
+
+      break if @tcp_connected_socket || @tls_connected_socket
+
       ssl_ready_sockets, hostname_resolved = (readable_fds || []).partition {
         @tls_handshaking_sockets.key?(it)
       }
 
       # TEMP
       if hostname_resolved.empty?
-        break if tcp_writable_sockets.any? || ssl_ready_sockets.any? || ssl_writable_sockets.any?
+        break if ssl_ready_sockets.any? || ssl_writable_sockets.any?
         next
       end
 
