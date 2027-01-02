@@ -217,17 +217,27 @@ class HTTPClient
         end
       end
 
-      break if @tcp_connected_socket || @tls_connected_socket
-
       ssl_ready_sockets, hostname_resolved = (readable_fds || []).partition {
         @tls_handshaking_sockets.key?(it)
       }
 
-      # TEMP
-      if hostname_resolved.empty?
-        break if ssl_ready_sockets.any? || ssl_writable_sockets.any?
-        next
+      (ssl_ready_sockets + ssl_writable_sockets).uniq.each do |ssl_socket|
+        break if @tls_connected_socket
+
+        if (error = advance_tls_handshake(ssl_socket))
+          last_error = error
+          @connection_attempt_delay_expires_at = nil
+        end
       end
+
+      break if @tcp_connected_socket || @tls_connected_socket
+
+      if last_error && @tls_handshaking_sockets.empty? && @tcp_connecting_sockets.empty? &&
+          !@connection_planner.connection_target_available? && !@network_query_result_channel.pending?
+        raise last_error
+      end
+
+      next if hostname_resolved.empty?
 
       while (result = @network_query_result_channel.get)
         raise result.error if result.unexpected_error?
