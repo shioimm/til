@@ -336,14 +336,15 @@ class HTTPClient
         end
       end
     end
+
+    cancel_pending_operations
+
+    socket = @tls_connected_socket || @tcp_connected_socket
+    request(socket)
   ensure
-    @tcp_connecting_sockets.each_key { |socket| close_socket(socket) }
-    @tls_handshaking_sockets.each_key { |socket| close_socket(socket) }
+    cancel_pending_operations
     close_socket(@tls_connected_socket)
     close_socket(@tcp_connected_socket)
-    @network_query_threads.each(&:exit)
-    @network_query_threads.each(&:join)
-    @network_query_result_channel.close_all
   end
 
   def resolve_hostname_asynchronously!(type, hostname = HOST)
@@ -362,6 +363,10 @@ class HTTPClient
   end
 
   private
+
+  def request(socket)
+    # WIP
+  end
 
   # HTTPClient#initial_getresources
   def initial_getresources(type)
@@ -450,6 +455,21 @@ class HTTPClient
   rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
     # Continue cleanup without replacing the original connection/request error.
     nil
+  end
+
+  def cancel_pending_operations
+    @connection_planner.discard_nat64_retries
+
+    [@tcp_connecting_sockets, @tls_handshaking_sockets].each do |connections|
+      connections.each_key do |socket|
+        close_socket(socket)
+      end
+      connections.clear
+    end
+
+    @network_query_threads.each(&:exit)
+    @network_query_threads.each(&:join)
+    @network_query_result_channel.close_all
   end
 
   def nonblocking_connect_with_tls(tcp_socket, ctx)
