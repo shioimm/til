@@ -128,19 +128,41 @@ class HTTPClient
         end
       end
 
-      break unless @network_query_result_channel.pending?
+      ends_at =
+        if @connection_planner.connection_target_available?
+          @resolution_delay_expires_at || @connection_attempt_delay_expires_at
+        else
+          Float::INFINITY
+        end
 
-      ends_at = @resolution_delay_expires_at || Float::INFINITY
+      wait_for_pref64 =
+        @nat64_discovery.pending? &&
+        (!queryable_record_types.include?(A_TYPE) || @connection_planner.nat64_retry_pending?)
+
+      if @tcp_connecting_sockets.empty? &&
+          @tls_handshaking_sockets.empty? &&
+          !@network_query_result_channel.hostname_resolution_pending? &&
+          !wait_for_pref64
+        # No delay remains: try the next connection target without waiting for IO.
+        next if ends_at.nil?
+
+        if ends_at == Float::INFINITY
+          raise last_error || SocketError.new("no addresses resolved for #{HOST}")
+        end
+      end
+
+      waiting_rfds =
+        (@network_query_result_channel.notifier || []) +
+        @tls_handshaking_sockets.select { |_, direction| direction == :read }.keys
+      waiting_wfds =
+        @tcp_connecting_sockets.keys +
+        @tls_handshaking_sockets.select { |_, direction| direction == :write }.keys
+
       timeout = second_to_timeout(current_clock_time, ends_at)
 
       puts "[DEBUG] #{count}: ** Start to wait **" if DEBUG
-      puts "[DEBUG] #{count}: IO.select(#{@network_query_result_channel.notifier}, nil, nil, #{timeout.inspect})" if DEBUG
-      readable_fds, = IO.select(
-        @network_query_result_channel.notifier,
-        nil,
-        nil,
-        timeout
-      )
+      puts "[DEBUG] #{count}: IO.select(#{waiting_rfds}, #{waiting_wfds}, nil, #{timeout.inspect})" if DEBUG
+      readable_fds, writable_fds, _ = IO.select(waiting_rfds, waiting_wfds, nil, timeout)
 
       now = current_clock_time
       if expired?(now, @resolution_delay_expires_at)
@@ -148,7 +170,23 @@ class HTTPClient
         @resolution_delay_expires_at = nil
       end
 
-      next unless readable_fds
+      if expired?(now, @connection_attempt_delay_expires_at)
+        puts "[DEBUG] #{count}: Connection Attempt Delay expired" if DEBUG
+        @connection_attempt_delay_expires_at = nil
+      end
+
+      ssl_writable_sockets, tcp_writable_sockets = (writable_fds || []).partition {
+        @tls_handshaking_sockets.key?(it)
+      }
+      ssl_ready_sockets, hostname_resolved = (readable_fds || []).partition {
+        @tls_handshaking_sockets.key?(it)
+      }
+
+      # TEMP
+      if hostname_resolved.empty?
+        break if tcp_writable_sockets.any? || ssl_ready_sockets.any? || ssl_writable_sockets.any?
+        next
+      end
 
       while (result = @network_query_result_channel.get)
         raise result.error if result.unexpected_error?
@@ -697,6 +735,10 @@ class HTTPClient
 
     def discard_nat64_retries
       @nat64_retries.clear
+    end
+
+    def nat64_retry_pending?
+      @nat64_retries.any?
     end
 
     def next_connection_target
